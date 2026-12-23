@@ -1,7 +1,7 @@
 name: agent_command_connector
-description: "Agent Command Connector — Cross-platform GUI & Headless 3-Agent Supervisor (macOS, Windows, Ubuntu)."
+description: "HQ Node Link — Cross-platform AI Node Connector & Headless 3-Agent Supervisor (macOS, Windows, Ubuntu)."
 publish_to: 'none'
-version: 2.5.0+1
+version: 2.5.1+2
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
@@ -25,5 +25,6 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
+    - assets/app_icon.png
     - assets/tray_icon.png
     - assets/tray_icon.ico

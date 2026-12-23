@@ -7,7 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
-const String kConnectorAppVersion = '2.5.0';
+const String kConnectorAppVersion = '2.5.1';
 const String kDefaultHubUrl = 'https://agent.hoangquoc.click';
 
 class SupervisedEngineInfo {

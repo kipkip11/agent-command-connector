@@ -12,10 +12,27 @@ from typing import Any
 
 import httpx
 
+from ..acp_client import AcpAdapterBase
 from ..config import GatewayConfig, _parse_env_file
 from ..models import EngineQuotaSummary, EngineStatus, ModelOption, PendingApproval, ProfileOption
 
 logger = logging.getLogger("agent_gateway.hermes")
+
+
+class _HermesAcpFallback(AcpAdapterBase):
+    """Headless ACP v1 stdio fallback using `hermes-acp --accept-hooks` when HTTP port 8642 is offline."""
+
+    engine_id = "hermes"
+    engine_name = "Hermes Agent"
+    engine_subtitle = "ACP Headless (hermes-acp)"
+
+    def __init__(self, config: GatewayConfig, bus: Any) -> None:
+        super().__init__(
+            list(config.hermes_acp_cmd),
+            bus,
+            auth_method_id=None,
+            approval_decider=config.should_auto_approve,
+        )
 
 
 def _epoch_to_iso(ts: Any) -> str:
@@ -57,6 +74,15 @@ class HermesAdapter:
         self._status_cache: tuple[float, EngineStatus] | None = None
         self._status_refresh_task: asyncio.Task[Any] | None = None
         self._shutting_down: bool = False
+        self._acp_fallback: _HermesAcpFallback | None = (
+            _HermesAcpFallback(config, bus) if config.hermes_acp_cmd else None
+        )
+        self._acp_sessions: set[str] = set()
+        self._last_mode: str = "http"
+
+    @property
+    def has_acp_fallback(self) -> bool:
+        return self._acp_fallback is not None and self._acp_fallback.is_configured
 
     @staticmethod
     def _probe_timeout() -> httpx.Timeout:
@@ -74,6 +100,11 @@ class HermesAdapter:
             try:
                 await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.0)
             except asyncio.TimeoutError:
+                pass
+        if self._acp_fallback is not None:
+            try:
+                await self._acp_fallback.shutdown()
+            except Exception:
                 pass
         if self._owns_client:
             await self._http.aclose()
@@ -246,6 +277,18 @@ class HermesAdapter:
             return cached.model_copy(update={"profiles": profiles, "models": models_out})
         if not force and now < self._offline_until:
             cfg_models = await asyncio.to_thread(self._read_config_models_sync)
+            if self.has_acp_fallback:
+                self._last_mode = "acp"
+                return EngineStatus(
+                    id="hermes",
+                    name=self.engine_name,
+                    subtitle="ACP Headless (hermes-acp)",
+                    available=True,
+                    protocol="hermes-acp",
+                    details="Hermes ACP Headless sẵn sàng (không cần mở Hermes hay cổng 8642)",
+                    profiles=profiles,
+                    models=cfg_models[:45] if compact else cfg_models[:120],
+                )
             return EngineStatus(
                 id="hermes",
                 name=self.engine_name,
@@ -316,12 +359,23 @@ class HermesAdapter:
         if not models:
             models = await asyncio.to_thread(self._read_config_models_sync)
 
+        protocol = "hermes-runs"
+        subtitle = self.engine_subtitle
+        if available:
+            self._last_mode = "http"
+        elif self.has_acp_fallback:
+            available = True
+            self._last_mode = "acp"
+            protocol = "hermes-acp"
+            subtitle = "ACP Headless (hermes-acp)"
+            details = "Hermes ACP Headless sẵn sàng (không cần mở Hermes hay cổng 8642)"
+
         status = EngineStatus(
             id="hermes",
             name=self.engine_name,
-            subtitle=self.engine_subtitle,
+            subtitle=subtitle,
             available=available,
-            protocol="hermes-runs",
+            protocol=protocol,
             details=details,
             profiles=profiles,
             models=models[:300],
@@ -689,9 +743,20 @@ class HermesAdapter:
                 timeout=10.0,
             )
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            if self.has_acp_fallback and self._acp_fallback is not None:
+                self._last_mode = "acp"
+                session_meta, acp_models = await self._acp_fallback.create_session(
+                    cwd, title=title, model=model, reasoning_effort=reasoning_effort
+                )
+                sid_acp = str(session_meta.get("session_id") or "")
+                if sid_acp:
+                    self._acp_sessions.add(sid_acp)
+                    self._session_profiles[sid_acp] = profile or "default"
+                session_meta["profile"] = profile or "default"
+                return {"session": session_meta, "models": acp_models}
             raise RuntimeError(
                 f"Hermes API Server ({self._config.hermes_base_url}) hiện chưa bật trên máy này. "
-                "Hãy chuyển sang engine Antigravity hoặc khởi động Hermes trên máy đích."
+                "Hãy chuyển sang engine Antigravity hoặc khởi chạy Hermes trên máy đích."
             ) from exc
         if resp.status_code in (200, 201):
             data = resp.json() or {}
@@ -725,6 +790,18 @@ class HermesAdapter:
     ) -> dict[str, Any]:
         prof = profile if profile is not None else self._session_profiles.get(session_id)
         self._session_profiles[session_id] = prof
+
+        if (session_id in self._acp_sessions or self._last_mode == "acp") and self.has_acp_fallback and self._acp_fallback is not None:
+            self._acp_sessions.add(session_id)
+            run_id = await self._acp_fallback.start_prompt(
+                session_id,
+                prompt,
+                cwd=cwd,
+                model=model,
+                reasoning_effort=reasoning_effort,
+            )
+            return {"run_id": run_id, "session_id": session_id}
+
         prefix = self._prefix(prof)
         target_sid = self._session_aliases.get(session_id, session_id)
 
@@ -744,9 +821,20 @@ class HermesAdapter:
         try:
             resp = await _post_run(target_sid, prompt)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            if self.has_acp_fallback and self._acp_fallback is not None:
+                self._last_mode = "acp"
+                self._acp_sessions.add(session_id)
+                run_id = await self._acp_fallback.start_prompt(
+                    session_id,
+                    prompt,
+                    cwd=cwd,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                )
+                return {"run_id": run_id, "session_id": session_id}
             raise RuntimeError(
                 f"Hermes API Server ({self._config.hermes_base_url}) hiện chưa bật trên máy này. "
-                "Hãy chuyển sang engine Antigravity hoặc khởi động Hermes trên máy đích."
+                "Hãy chuyển sang engine Antigravity hoặc khởi chạy Hermes trên máy đích."
             ) from exc
         if resp.status_code == 401:
             self.reload_keys()
@@ -939,6 +1027,8 @@ class HermesAdapter:
     async def respond_approval(self, request_id: str, choice: str) -> bool:
         entry = self._approval_runs.pop(request_id, None)
         if not entry:
+            if self._acp_fallback is not None:
+                return await self._acp_fallback.respond_approval(request_id, choice)
             return False
         run_id, prefix, session_id = entry
         prof = self._session_profiles.get(session_id)
@@ -972,6 +1062,9 @@ class HermesAdapter:
         return resp.status_code == 200
 
     async def stop_session(self, session_id: str) -> bool:
+        if session_id in self._acp_sessions and self._acp_fallback is not None:
+            await self._acp_fallback.cancel_session(session_id)
+            return True
         run_id = self._session_runs.get(session_id)
         if not run_id:
             return False

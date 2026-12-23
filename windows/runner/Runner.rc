@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "com.hoangquoc" "\0"
-            VALUE "FileDescription", "agent_command_connector" "\0"
+            VALUE "FileDescription", "HQ Node Link" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "agent_command_connector" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 com.hoangquoc. All rights reserved." "\0"
             VALUE "OriginalFilename", "agent_command_connector.exe" "\0"
-            VALUE "ProductName", "agent_command_connector" "\0"
+            VALUE "ProductName", "HQ Node Link" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

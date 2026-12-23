@@ -182,3 +182,59 @@ async def test_harness_adapter_reads_custom_models_from_acp_patch(tmp_path: Path
     assert status.models[0].id == '["ai","AI"]'
     assert status.models[0].group == "AI"
 
+
+@pytest.mark.asyncio
+async def test_hermes_adapter_falls_back_to_acp_when_http_port_8642_offline(tmp_path: Path):
+    def offline_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused", request=request)
+
+    cfg = GatewayConfig(
+        api_token="t",
+        state_dir=tmp_path,
+        workspace_roots=[tmp_path],
+        hermes_base_url="http://127.0.0.1:8642",
+        hermes_api_key="",
+        hermes_home=tmp_path,
+        hermes_acp_cmd=["hermes-acp", "--accept-hooks"],
+    )
+    bus = SessionStreamBus()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(offline_handler))
+    adapter = HermesAdapter(cfg, bus, http_client=client)
+
+    class _MockAcpFallback:
+        is_configured = True
+
+        async def create_session(self, cwd: str, **kwargs):
+            return (
+                {"session_id": "hermes_acp_1", "engine": "hermes", "title": "Hermes ACP", "cwd": cwd, "status": "idle"},
+                [],
+            )
+
+        async def start_prompt(self, sid: str, prompt: str, **kwargs):
+            return "run_acp_99"
+
+        async def cancel_session(self, sid: str):
+            pass
+
+        async def respond_approval(self, req_id: str, choice: str) -> bool:
+            return True
+
+        async def shutdown(self):
+            pass
+
+    adapter._acp_fallback = _MockAcpFallback()  # type: ignore[assignment]
+    try:
+        st = await adapter.get_status(force=True)
+        assert st.available is True
+        assert st.protocol == "hermes-acp"
+
+        created = await adapter.create_session(str(tmp_path), title="Win Test")
+        assert created["session"]["session_id"] == "hermes_acp_1"
+
+        run_info = await adapter.start_prompt("hermes_acp_1", "Xin chào Hermes")
+        assert run_info["run_id"] == "run_acp_99"
+        assert await adapter.stop_session("hermes_acp_1") is True
+    finally:
+        await adapter.shutdown()
+        await client.aclose()
+

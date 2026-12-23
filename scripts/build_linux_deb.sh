@@ -33,8 +33,10 @@ chmod 755 "$OPT_DIR/agent_command_connector"
 if [ -d "$ROOT_DIR/runtime_payload" ]; then
   cp -a "$ROOT_DIR/runtime_payload/." "$OPT_DIR/runtime_payload/"
 fi
-if [ -f "$ROOT_DIR/assets/tray_icon.png" ]; then
-  cp "$ROOT_DIR/assets/tray_icon.png" "$ICON_DIR/agent-command-connector.png"
+if [ -f "$ROOT_DIR/assets/app_icon.png" ]; then
+  cp "$ROOT_DIR/assets/app_icon.png" "$ICON_DIR/hq-node-link.png"
+elif [ -f "$ROOT_DIR/assets/tray_icon.png" ]; then
+  cp "$ROOT_DIR/assets/tray_icon.png" "$ICON_DIR/hq-node-link.png"
 fi
 
 cat > "$BIN_DIR/agent-command-connector" <<'EOF'
@@ -45,10 +47,10 @@ chmod 755 "$BIN_DIR/agent-command-connector"
 
 cat > "$APP_DIR/agent-command-connector.desktop" <<'EOF'
 [Desktop Entry]
-Name=Agent Command Connector
-Comment=Phần mềm kết nối AI Agent & Giám sát 3 Agent chạy ngầm (Antigravity, Hermes, Harness)
+Name=HQ Node Link
+Comment=Phần mềm kết nối máy AI Agent & Giám sát 3 Agent chạy ngầm (Antigravity, Hermes, Harness)
 Exec=/usr/local/bin/agent-command-connector
-Icon=agent-command-connector
+Icon=hq-node-link
 Terminal=false
 Type=Application
 Categories=Development;Utility;

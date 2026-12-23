@@ -84,21 +84,30 @@ class _ConnectorHomeScreenState extends State<ConnectorHomeScreen> {
                       padding: const EdgeInsets.fromLTRB(16, 18, 16, 12),
                       child: Row(
                         children: [
-                          Container(
-                            width: 34,
-                            height: 34,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(9),
-                              gradient: const LinearGradient(
-                                colors: [Color(0xFF2563EB), Color(0xFF10B981)],
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(9),
+                            child: Image.asset(
+                              'assets/app_icon.png',
+                              width: 34,
+                              height: 34,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(9),
+                                  gradient: const LinearGradient(
+                                    colors: [Color(0xFF10B981), Color(0xFF06B6D4)],
+                                    begin: Alignment.topLeft,
+                                    end: Alignment.bottomRight,
+                                  ),
+                                ),
+                                child: const Icon(
+                                  CupertinoIcons.antenna_radiowaves_left_right,
+                                  color: Colors.white,
+                                  size: 18,
+                                ),
                               ),
-                            ),
-                            child: const Icon(
-                              CupertinoIcons.antenna_radiowaves_left_right,
-                              color: Colors.white,
-                              size: 18,
                             ),
                           ),
                           const SizedBox(width: 10),
@@ -107,7 +116,7 @@ class _ConnectorHomeScreenState extends State<ConnectorHomeScreen> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 const Text(
-                                  'Agent Connector',
+                                  'HQ Node Link',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
@@ -116,7 +125,7 @@ class _ConnectorHomeScreenState extends State<ConnectorHomeScreen> {
                                   ),
                                 ),
                                 Text(
-                                  'v$kConnectorAppVersion · Headless',
+                                  'v$kConnectorAppVersion · 3-Agent Hub',
                                   style: TextStyle(
                                     fontSize: 11.5,
                                     color: cs.onSurfaceVariant,

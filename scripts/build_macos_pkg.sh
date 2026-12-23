@@ -20,7 +20,7 @@ echo "==> Building Agent Command Connector GUI v${VERSION} for macOS (Release)..
 flutter pub get
 flutter build macos --release
 
-APP_PATH="$ROOT_DIR/build/macos/Build/Products/Release/Agent Command Connector.app"
+APP_PATH="$ROOT_DIR/build/macos/Build/Products/Release/HQ Node Link.app"
 if [ ! -d "$APP_PATH" ]; then
   APP_PATH="$(find "$ROOT_DIR/build/macos/Build/Products/Release" -maxdepth 1 -name '*.app' | head -n 1)"
 fi
@@ -36,10 +36,10 @@ trap 'rm -rf "$STAGE"' EXIT
 PKG_STAGE="$STAGE/payload"
 PKG_SCRIPTS="$STAGE/scripts"
 mkdir -p "$PKG_STAGE/Applications" "$PKG_SCRIPTS"
-cp -R "$APP_PATH" "$PKG_STAGE/Applications/Agent Command Connector.app"
+cp -R "$APP_PATH" "$PKG_STAGE/Applications/HQ Node Link.app"
 
-# Embed Gateway v2.5.0 runtime_payload inside .app/Contents/Resources/runtime_payload
-PAYLOAD_DST="$PKG_STAGE/Applications/Agent Command Connector.app/Contents/Resources/runtime_payload"
+# Embed Gateway v2.5.1 runtime_payload inside .app/Contents/Resources/runtime_payload
+PAYLOAD_DST="$PKG_STAGE/Applications/HQ Node Link.app/Contents/Resources/runtime_payload"
 mkdir -p "$PAYLOAD_DST/gateway" "$PAYLOAD_DST/scripts"
 printf '%s\n' "$VERSION" > "$PAYLOAD_DST/VERSION"
 cat > "$PAYLOAD_DST/hub.defaults.env" <<'EOF'
@@ -59,19 +59,19 @@ rsync -a --exclude '__pycache__' --exclude '.DS_Store' "$SRC_SC/" "$PAYLOAD_DST/
 chmod +x "$PAYLOAD_DST/scripts/"*.sh "$PAYLOAD_DST/scripts/gateway_watchdog.pyw"
 
 # Strip extended attributes & deep-sign bundle
-xattr -cr "$PKG_STAGE/Applications/Agent Command Connector.app" || true
-codesign --force --deep --sign - "$PKG_STAGE/Applications/Agent Command Connector.app"
-codesign --verify --deep --strict "$PKG_STAGE/Applications/Agent Command Connector.app"
+xattr -cr "$PKG_STAGE/Applications/HQ Node Link.app" || true
+codesign --force --deep --sign - "$PKG_STAGE/Applications/HQ Node Link.app"
+codesign --verify --deep --strict "$PKG_STAGE/Applications/HQ Node Link.app"
 
 cat > "$PKG_SCRIPTS/postinstall" <<'POSTEOF'
 #!/bin/sh
-xattr -cr "/Applications/Agent Command Connector.app" 2>/dev/null || true
-codesign --force --deep --sign - "/Applications/Agent Command Connector.app" 2>/dev/null || true
+xattr -cr "/Applications/HQ Node Link.app" 2>/dev/null || true
+codesign --force --deep --sign - "/Applications/HQ Node Link.app" 2>/dev/null || true
 CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || true)"
 if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
   USER_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
   if [ -n "$USER_UID" ]; then
-    launchctl asuser "$USER_UID" sudo -u "$CONSOLE_USER" open "/Applications/Agent Command Connector.app" >/dev/null 2>&1 || true
+    launchctl asuser "$USER_UID" sudo -u "$CONSOLE_USER" open "/Applications/HQ Node Link.app" >/dev/null 2>&1 || true
   fi
 fi
 exit 0
@@ -90,7 +90,7 @@ pkgbuild \
 cat > "$STAGE/distribution.xml" <<DISTEOF
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="1">
-  <title>Agent Command Connector v${VERSION}</title>
+  <title>HQ Node Link v${VERSION}</title>
   <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
   <choices-outline>
     <line choice="default">

@@ -60,6 +60,8 @@ def find_hermes_binary(explicit: str = "", hermes_home: Path | None = None) -> s
         local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
         app_data = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
         candidates.extend([
+            local_app / "hermes" / "bin" / "hermes.exe",
+            local_app / "hermes" / "bin" / "hermes-acp.exe",
             local_app / "Programs" / "Hermes" / "hermes.exe",
             app_data / "npm" / "hermes.cmd",
         ])

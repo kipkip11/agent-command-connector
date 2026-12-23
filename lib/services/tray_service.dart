@@ -26,7 +26,7 @@ class ConnectorTrayService with TrayListener, WindowListener {
         size: Size(880, 620),
         minimumSize: Size(740, 520),
         center: true,
-        title: 'Agent Command Connector',
+        title: 'HQ Node Link',
       );
       await windowManager.waitUntilReadyToShow(options, () async {
         await windowManager.show();
@@ -44,7 +44,7 @@ class ConnectorTrayService with TrayListener, WindowListener {
           : 'assets/tray_icon.png';
       await trayManager.setIcon(iconPath);
       if (!Platform.isLinux) {
-        await trayManager.setToolTip('Agent Command Connector');
+        await trayManager.setToolTip('HQ Node Link');
       }
       trayManager.addListener(this);
       await refreshTrayMenu();
