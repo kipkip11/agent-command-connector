@@ -1,0 +1,2895 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import mimetypes
+import os
+import platform
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import zipfile
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+from urllib.parse import parse_qs, quote
+
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+
+from . import __version__
+from .acp_client import AcpSessionBusyError, is_acp_auth_or_connection_error
+from .adapters.antigravity import AntigravityAdapter
+from .adapters.harness import HarnessAdapter
+from .adapters.hermes import HermesAdapter
+from .auth_store import AuthError, AuthPrincipal, UserAuthStore
+from .config import GatewayConfig
+from .fleet_store import FleetStore
+from .group_orchestrator import GroupOrchestrator
+from .models import (
+    AdminCreateUserRequest,
+    AdminUpdateUserRequest,
+    ApprovalReplyRequest,
+    ApprovalSettingsRequest,
+    AttachmentRef,
+    AuthSettingsRequest,
+    CancelAntigravityLoginRequest,
+    ChangePasswordRequest,
+    CompleteAntigravityLoginRequest,
+    CreateAntigravityProfileRequest,
+    CreateSessionRequest,
+    DeviceEnrollRequest,
+    EngineId,
+    RenameAntigravityProfileRequest,
+    RenameMachineRequest,
+    SendPromptRequest,
+    SteerRequest,
+    SyncProfileRequest,
+    UserLoginRequest,
+    UserRegisterRequest,
+    WorkspaceInfo,
+)
+from .session_store import SessionStore
+from .stream_bus import SessionStreamBus
+from .relay import RelayHubRegistry, RelaySpokeClient
+from .agent_supervisor import HeadlessAgentSupervisor
+from .push_notifier import HubPushNotifier, PWA_SERVICE_WORKER_JS, build_pwa_html
+from .hub_poller import HubBackgroundPoller
+from .remote_worker import RemoteWorkerService
+from .stt_service import GatewaySttService
+from .tts_service import GatewayTtsService
+from .update_broker import UpdateBroker
+
+
+class GatewayRuntime:
+    def __init__(self, config: GatewayConfig | None = None) -> None:
+        self.config = config or GatewayConfig.from_env()
+        self.store = SessionStore(self.config.state_dir / "sessions.db")
+        self._interrupted_sessions: list[dict[str, Any]] = self.store.claim_interrupted_running_sessions()
+        self.auth_store = UserAuthStore(self.config.state_dir / "auth.db")
+        self.fleet_store = FleetStore(self.config.state_dir / "fleet.db")
+        self.fleet_store.reset_stale_running_groups()
+        self.group_orchestrator = GroupOrchestrator(self)
+        self.bus = SessionStreamBus(store=self.store)
+        self.antigravity = AntigravityAdapter(self.config, self.bus)
+        self.hermes = HermesAdapter(self.config, self.bus)
+        self.harness = HarnessAdapter(self.config, self.bus)
+        self.supervisor = HeadlessAgentSupervisor(self)
+        self.push_notifier = HubPushNotifier(self.config.state_dir)
+        self.hub_poller = HubBackgroundPoller(self.push_notifier)
+        self.tts_service = GatewayTtsService()
+        self.stt_service = GatewaySttService()
+        self.remote_worker = RemoteWorkerService(self.config)
+        self.update_broker = UpdateBroker()
+        self.relay_hub = RelayHubRegistry(
+            on_change=self.notify_machines_changed,
+            state_dir=self.config.state_dir,
+        )
+        self.relay_spoke: RelaySpokeClient | None = None
+        self._global_subs: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._watch_task: asyncio.Task[None] | None = None
+        self._recovery_task: asyncio.Task[None] | None = None
+        self._last_disk_sig: tuple[int, ...] = ()
+        self.bus.add_listener(self._on_bus_event)
+
+    async def _on_bus_event(self, event: Any) -> None:
+        ev_type = getattr(event, "type", "")
+        session_id = getattr(event, "session_id", "")
+        engine = getattr(event, "engine", "antigravity")
+        data = getattr(event, "data", {}) or {}
+        engine_label = {"antigravity": "Antigravity", "hermes": "Hermes", "harness": "Harness"}.get(engine, engine)
+
+        if ev_type == "approval.request":
+            payload = dict(data)
+            payload.setdefault("session_id", session_id)
+            payload.setdefault("engine", engine)
+            self.broadcast_global("approval.request", payload)
+            req_id = str(payload.get("request_id") or getattr(event, "event_id", ""))
+            title_raw = str(payload.get("title") or "Yêu cầu thực thi lệnh").strip()
+            cmd = str(payload.get("command") or payload.get("description") or "").strip()
+            body = f"{engine_label}: {title_raw}"
+            if cmd:
+                body = f"{body} — {cmd[:140]}"
+            await self.push_notifier.notify(
+                module="agent",
+                title="AI Agent cần bạn đồng ý",
+                body=body,
+                event_key=f"agent_approval_{req_id}",
+                deep_link=f"hqhub://open?module=agent&session={session_id}&approval={req_id}",
+                urgency="high",
+                tag=f"agent-approval-{session_id}",
+                extra={"session_id": session_id, "engine": engine, "request_id": req_id, "kind": "approval"},
+            )
+        elif ev_type == "approval.resolved":
+            self.broadcast_global(
+                "approval.resolved",
+                {
+                    "request_id": str(data.get("request_id") or ""),
+                    "session_id": session_id,
+                    "engine": engine,
+                    "choice": str(data.get("choice") or ""),
+                },
+            )
+        elif ev_type == "error":
+            self.store.update_session_status(session_id, "idle")
+        elif ev_type == "done":
+            self.store.update_session_status(session_id, "idle")
+            stop_reason = str(data.get("stop_reason") or "completed").strip().lower()
+            if stop_reason == "cancelled":
+                self.broadcast_global(
+                    "sessions.updated",
+                    {
+                        "reason": "session_cancelled",
+                        "session_id": session_id,
+                        "engine": engine,
+                        "status": "idle",
+                        "stop_reason": stop_reason,
+                    },
+                )
+                return
+            preview = self.bus.get_last_assistant_preview(session_id, max_len=160)
+            session_meta = self.store.get_session(session_id)
+            session_title = str((session_meta or {}).get("title") or "").strip()
+            done_payload = {
+                "session_id": session_id,
+                "engine": engine,
+                "stop_reason": stop_reason,
+                "title": session_title,
+                "preview": preview,
+                "event_id": getattr(event, "event_id", ""),
+            }
+            self.broadcast_global("session.done", done_payload)
+            is_error = stop_reason in ("error", "empty_turn", "interrupted")
+            if stop_reason == "empty_turn":
+                notif_title = f"AI Agent dừng giữa chừng ({engine_label})"
+            elif stop_reason == "interrupted":
+                notif_title = f"AI Agent bị gián đoạn ({engine_label})"
+            elif is_error:
+                notif_title = f"AI Agent gặp lỗi ({engine_label})"
+            else:
+                notif_title = f"AI Agent đã hoàn thành ({engine_label})"
+            if preview:
+                notif_body = preview
+            elif stop_reason == "empty_turn":
+                notif_body = "AI dừng trước khi xuất phản hồi. Mở phiên và gửi 'tiếp tục' để chạy nốt."
+            elif stop_reason == "interrupted":
+                notif_body = "Gateway vừa khởi động lại trong lúc phiên đang chạy. Chạm để xem trạng thái."
+            elif session_title:
+                notif_body = f'Phiên "{session_title}" đã xong. Chạm để xem kết quả.'
+            else:
+                notif_body = "Tác vụ đã hoàn tất. Chạm để mở kết quả trong Hoàng Quốc Hub."
+            await self.push_notifier.notify(
+                module="agent",
+                title=notif_title,
+                body=notif_body,
+                event_key=f"agent_done_{getattr(event, 'event_id', session_id)}",
+                deep_link=f"hqhub://open?module=agent&session={session_id}",
+                urgency="high" if is_error else "normal",
+                tag=f"agent-done-{session_id}",
+                extra={"session_id": session_id, "engine": engine, "stop_reason": stop_reason, "kind": "done"},
+            )
+
+    def _compute_disk_signature(self) -> tuple[int, ...]:
+        """Ultra-fast stat()-only fingerprint (<0.2ms) of Antigravity, Hermes, Harness stores."""
+        def _mtime(p: Path) -> int:
+            try:
+                return p.stat().st_mtime_ns
+            except OSError:
+                return 0
+
+        agy_db = self.config.antigravity_home / "conversation_summaries.db"
+        agy_wal = agy_db.with_name(agy_db.name + "-wal")
+        hermes_db = self.config.hermes_home / "state.db"
+        hermes_wal = hermes_db.with_name(hermes_db.name + "-wal")
+        dsh_dir = self.config.dsh_home / "storages" / "session_projcache" / "sessions"
+        return (
+            _mtime(agy_db),
+            _mtime(agy_wal),
+            _mtime(hermes_db),
+            _mtime(hermes_wal),
+            _mtime(dsh_dir),
+        )
+
+    def broadcast_global(self, event_type: str, data: dict[str, Any] | None = None) -> None:
+        if not self._global_subs:
+            return
+        payload = {"type": event_type, "data": data or {}}
+        for q in list(self._global_subs):
+            if q.full():
+                with suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with suppress(asyncio.QueueFull):
+                q.put_nowait(payload)
+
+    def _enrich_machines_with_fleet(self, machines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        policies = self.fleet_store.list_policies()
+        clusters = self.fleet_store.list_clusters(include_all=True)
+        groups = self.fleet_store.list_group_rooms(include_all=True)
+        out: list[dict[str, Any]] = []
+        for m in machines:
+            mid = str(m.get("machine_id") or "")
+            pol = policies.get(mid) or self.fleet_store.get_policy(mid)
+            c_list = self.fleet_store.clusters_for_machine(mid, clusters)
+            g_list = self.fleet_store.groups_for_machine(mid, groups)
+            merged_names: list[str] = []
+            for item in g_list + c_list:
+                nm = item["name"]
+                if nm and nm not in merged_names:
+                    merged_names.append(nm)
+            enriched = dict(m)
+            enriched["collab_mode"] = pol["collab_mode"]
+            enriched["allow_incoming"] = bool(pol["allow_incoming"])
+            enriched["allow_outgoing"] = bool(pol["allow_outgoing"])
+            enriched["cluster_ids"] = [c["cluster_id"] for c in c_list]
+            enriched["group_ids"] = [g["room_id"] for g in g_list]
+            enriched["group_names"] = [g["name"] for g in g_list]
+            enriched["cluster_names"] = merged_names
+            out.append(enriched)
+        return out
+
+    def notify_machines_changed(self) -> None:
+        self.broadcast_global(
+            "machines.updated",
+            {"machines": self._enrich_machines_with_fleet(self.relay_hub.list_machines())},
+        )
+
+    def notify_fleet_changed(self) -> None:
+        self.broadcast_global("fleet.updated", {"updated_at": secrets.token_hex(4)})
+        self.notify_machines_changed()
+
+    def start_watchers(self) -> None:
+        if self._watch_task is not None and not self._watch_task.done():
+            return
+        self._last_disk_sig = self._compute_disk_signature()
+
+        async def _loop() -> None:
+            while True:
+                await asyncio.sleep(6.0)
+                if not self._global_subs:
+                    continue
+                sig = self._compute_disk_signature()
+                if sig != self._last_disk_sig:
+                    self._last_disk_sig = sig
+                    self.broadcast_global("sessions.updated", {"reason": "disk_change"})
+
+        self._watch_task = asyncio.create_task(_loop())
+
+    def adapter_for(self, engine: EngineId) -> Any:
+        if engine == "antigravity":
+            return self.antigravity
+        if engine == "hermes":
+            return self.hermes
+        if engine == "harness":
+            return self.harness
+        raise HTTPException(status_code=404, detail=f"Unknown engine: {engine}")
+
+    async def recover_interrupted_sessions(self, *, delay_seconds: float = 2.0) -> list[str]:
+        """Auto-resume sessions that were interrupted mid-turn by a Gateway restart so they always report back."""
+        if not self._interrupted_sessions:
+            return []
+        if delay_seconds > 0:
+            await asyncio.sleep(delay_seconds)
+        pending = list(self._interrupted_sessions)
+        self._interrupted_sessions.clear()
+        resumed_ids: list[str] = []
+        logger = logging.getLogger(__name__)
+
+        for sess in pending:
+            session_id = str(sess.get("session_id") or "")
+            raw_engine = str(sess.get("engine") or "antigravity")
+            if not session_id or raw_engine not in ("antigravity", "hermes", "harness"):
+                continue
+            engine: EngineId = raw_engine  # type: ignore[assignment]
+            cwd = str(sess.get("cwd") or "") or None
+            profile = sess.get("profile")
+            model = sess.get("model")
+            already_attempted = int(sess.get("recovery_attempted") or 0) > 0
+
+            if already_attempted:
+                await self.bus.publish(
+                    session_id,
+                    engine,
+                    "message.delta",
+                    {
+                        "delta": (
+                            "\n\n⚠️ Gateway vừa khởi động lại nhiều lần trong lúc phiên đang chạy nên đã dừng tự động nối tiếp. "
+                            "Hãy kiểm tra trạng thái hoặc gửi 'tiếp tục'."
+                        )
+                    },
+                )
+                await self.bus.publish(session_id, engine, "done", {"stop_reason": "interrupted"})
+                continue
+
+            adapter = self.adapter_for(engine)
+            if hasattr(adapter, "is_configured") and not adapter.is_configured:
+                await self.bus.publish(
+                    session_id,
+                    engine,
+                    "message.delta",
+                    {
+                        "delta": (
+                            "\n\n⚠️ Gateway vừa khởi động lại trong lúc phiên đang chạy. "
+                            "Engine hiện chưa sẵn sàng để tự động nối tiếp — hãy gửi 'tiếp tục' khi sẵn sàng."
+                        )
+                    },
+                )
+                await self.bus.publish(session_id, engine, "done", {"stop_reason": "interrupted"})
+                continue
+
+            if hasattr(adapter, "is_session_running") and adapter.is_session_running(session_id):
+                continue
+
+            logger.info("Auto-resuming interrupted %s session %s after Gateway restart", engine, session_id)
+            self.store.upsert_session(
+                session_id=session_id,
+                engine=engine,
+                title="",
+                cwd=cwd or "",
+                profile=profile,
+                model=model,
+                status="running",
+                recovery_attempted=1,
+            )
+            self.broadcast_global(
+                "sessions.updated",
+                {
+                    "reason": "auto_resume",
+                    "session_id": session_id,
+                    "engine": engine,
+                    "status": "running",
+                },
+            )
+            await self.bus.publish(
+                session_id,
+                engine,
+                "status",
+                {
+                    "status": "running",
+                    "message": "🔄 Gateway vừa khởi động lại — đang tự động nối tiếp và báo cáo kết quả…",
+                },
+            )
+            recovery_prompt = (
+                "[Hệ thống thông báo tự động] Agent Gateway vừa khởi động lại trong lúc bạn đang thực thi tác vụ trước đó "
+                "nên phiên làm việc bị gián đoạn trước khi kịp xuất báo cáo cuối cùng. "
+                "Hãy kiểm tra lại trạng thái hiện tại, hoàn tất nốt phần việc còn dang dở (nếu có) "
+                "và viết báo cáo kết quả rõ ràng, đầy đủ cho người dùng (KHÔNG khởi động lại Gateway thêm lần nữa)."
+            )
+            try:
+                await adapter.start_prompt(
+                    session_id,
+                    recovery_prompt,
+                    cwd=cwd,
+                    profile=profile,
+                    model=model,
+                )
+                resumed_ids.append(session_id)
+            except Exception as exc:
+                logger.warning("Failed to auto-resume interrupted session %s: %s", session_id, exc)
+                self.store.update_session_status(session_id, "idle")
+                await self.bus.publish(
+                    session_id,
+                    engine,
+                    "message.delta",
+                    {
+                        "delta": (
+                            f"\n\n⚠️ Gateway vừa khởi động lại trong lúc phiên đang chạy nhưng không thể tự động nối tiếp ({exc}). "
+                            "Hãy gửi 'tiếp tục' để kiểm tra kết quả."
+                        )
+                    },
+                )
+                await self.bus.publish(session_id, engine, "error", {"message": str(exc)})
+                await self.bus.publish(session_id, engine, "done", {"stop_reason": "error"})
+
+        return resumed_ids
+
+    async def shutdown(self) -> None:
+        await self.hub_poller.stop()
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._recovery_task
+            self._recovery_task = None
+        if self._watch_task is not None:
+            self._watch_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._watch_task
+            self._watch_task = None
+        await asyncio.gather(
+            self.supervisor.shutdown(),
+            self.antigravity.shutdown(),
+            self.hermes.shutdown(),
+            self.harness.shutdown(),
+            self.remote_worker.shutdown(),
+            self.group_orchestrator.shutdown(),
+            return_exceptions=True,
+        )
+        self.store.close()
+        self.auth_store.close()
+        self.fleet_store.close()
+
+
+async def _run_session_ws_stream(
+    rt: GatewayRuntime,
+    *,
+    session_id: str,
+    after_seq: int,
+    candidate_token: str,
+    accept_cb: Callable[[], Awaitable[None]],
+    reject_cb: Callable[[int], Awaitable[None]],
+    send_text_cb: Callable[[str], Awaitable[None]],
+    recv_text_cb: Callable[[], Awaitable[str]],
+) -> None:
+    is_valid = bool(candidate_token and secrets.compare_digest(candidate_token, rt.config.api_token))
+    if not is_valid and candidate_token:
+        principal = rt.auth_store.resolve_session(candidate_token)
+        is_valid = bool(principal and principal.is_admin)
+    if not is_valid:
+        await reject_cb(4401)
+        return
+
+    await accept_cb()
+
+    async def sender() -> None:
+        async for ev in rt.bus.subscribe(session_id, after_seq=after_seq):
+            await send_text_cb(ev.model_dump_json())
+
+    send_task = asyncio.create_task(sender())
+    try:
+        while True:
+            raw = await recv_text_cb()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("type") == "ping":
+                await send_text_cb(json.dumps({"type": "pong"}))
+            elif msg.get("type") == "approval":
+                req_id = str(msg.get("request_id") or "")
+                choice = str(msg.get("choice") or "deny")
+                approval = await rt.bus.get_approval(req_id)
+                if approval:
+                    await rt.adapter_for(approval.engine).respond_approval(req_id, choice)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        send_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await send_task
+
+
+def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
+    rt = runtime or GatewayRuntime()
+
+    async def _run_global_ws_stream(
+        candidate_token: str,
+        accept_cb: Callable[[], Awaitable[None]],
+        reject_cb: Callable[[int], Awaitable[None]],
+        send_text_cb: Callable[[str], Awaitable[None]],
+        recv_text_cb: Callable[[], Awaitable[str]],
+    ) -> None:
+        is_master = bool(candidate_token and secrets.compare_digest(candidate_token, rt.config.api_token))
+        principal = None if is_master else (rt.auth_store.resolve_session(candidate_token) if candidate_token else None)
+        if not is_master and principal is None:
+            await reject_cb(4401)
+            return
+        await accept_cb()
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+        rt._global_subs.add(q)
+        if is_master or (principal and principal.is_admin):
+            init_machines = rt.relay_hub.list_machines(enrolled_devices=rt.auth_store.list_devices())
+        else:
+            assert principal is not None
+            init_machines = rt.relay_hub.list_machines(
+                owner_user_id=principal.user_id,
+                enrolled_devices=rt.auth_store.list_devices(owner_user_id=principal.user_id),
+            )
+        await send_text_cb(
+            json.dumps(
+                {
+                    "type": "hello",
+                    "version": __version__,
+                    "approval_mode": rt.config.approval_mode,
+                    "machines": init_machines,
+                },
+                separators=(",", ":"),
+            )
+        )
+
+        async def _sender() -> None:
+            while True:
+                item = await q.get()
+                ev_type = item.get("type")
+                if ev_type == "sync.updated":
+                    target_uid = str((item.get("data") or {}).get("user_id") or "")
+                    if is_master or principal is None or target_uid != principal.user_id:
+                        continue
+                elif (
+                    not is_master
+                    and principal is not None
+                    and not principal.is_admin
+                    and ev_type == "machines.updated"
+                ):
+                    filtered = rt.relay_hub.list_machines(
+                        owner_user_id=principal.user_id,
+                        enrolled_devices=rt.auth_store.list_devices(owner_user_id=principal.user_id),
+                    )
+                    item = {"type": "machines.updated", "data": {"machines": filtered}}
+                await send_text_cb(json.dumps(item, separators=(",", ":")))
+
+        send_task = asyncio.create_task(_sender())
+        try:
+            while True:
+                raw = await recv_text_cb()
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if msg.get("type") == "ping":
+                    await send_text_cb('{"type":"pong"}')
+        except WebSocketDisconnect:
+            pass
+        finally:
+            rt._global_subs.discard(q)
+            send_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await send_task
+
+    async def _spoke_ws_handler(
+        path: str,
+        query_str: str,
+        headers: dict[str, str],
+        accept_cb: Callable[[], Awaitable[None]],
+        reject_cb: Callable[[int], Awaitable[None]],
+        send_text_cb: Callable[[str], Awaitable[None]],
+        inbound_q: asyncio.Queue[str],
+    ) -> None:
+        params = parse_qs(query_str)
+        auth_header = headers.get("authorization") or headers.get("Authorization") or ""
+        query_token = (params.get("token") or [""])[0]
+        candidate = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else query_token.strip()
+
+        async def _recv_from_queue() -> str:
+            item = await inbound_q.get()
+            if item == "__RELAY_CLOSE__":
+                raise WebSocketDisconnect(code=1000)
+            return item
+
+        if path.rstrip("/") == "/ws/events":
+            await _run_global_ws_stream(
+                candidate_token=candidate,
+                accept_cb=accept_cb,
+                reject_cb=reject_cb,
+                send_text_cb=send_text_cb,
+                recv_text_cb=_recv_from_queue,
+            )
+            return
+
+        if not path.startswith("/ws/sessions/"):
+            await reject_cb(4404)
+            return
+        session_id = path[len("/ws/sessions/"):].strip("/")
+        try:
+            after_seq = int((params.get("after_seq") or ["0"])[0])
+        except ValueError:
+            after_seq = 0
+
+        await _run_session_ws_stream(
+            rt,
+            session_id=session_id,
+            after_seq=after_seq,
+            candidate_token=candidate,
+            accept_cb=accept_cb,
+            reject_cb=reject_cb,
+            send_text_cb=send_text_cb,
+            recv_text_cb=_recv_from_queue,
+        )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.runtime = rt
+        rt.start_watchers()
+        rt.hub_poller.start()
+        rt.antigravity._schedule_prewarm()
+        rt.supervisor.start()
+        if (
+            rt._interrupted_sessions
+            and os.environ.get("AUTO_RESUME_INTERRUPTED_SESSIONS", "true").strip().lower()
+            not in ("0", "false", "no")
+        ):
+            rt._recovery_task = asyncio.create_task(rt.recover_interrupted_sessions())
+        if rt.config.relay_hub_url:
+            rt.relay_spoke = RelaySpokeClient(
+                hub_url=rt.config.relay_hub_url,
+                hub_token=rt.config.relay_hub_token or rt.config.api_token,
+                machine_id=rt.config.relay_machine_id or socket.gethostname(),
+                machine_name=rt.config.relay_machine_name or socket.gethostname(),
+                app=app,
+                ws_handler=_spoke_ws_handler,
+            )
+            rt.relay_spoke.start()
+        yield
+        if rt.relay_spoke is not None:
+            await rt.relay_spoke.stop()
+        await rt.shutdown()
+
+    app = FastAPI(
+        title="Agent Command Gateway",
+        version=__version__,
+        description="Unified remote gateway for Antigravity IDE, Hermes Agent, and DeepSeek Harness",
+        lifespan=lifespan,
+    )
+    app.state.runtime = rt
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.add_middleware(GZipMiddleware, minimum_size=800)
+
+    def _resolve_principal(candidate: str) -> AuthPrincipal | None:
+        tok = candidate.strip()
+        if not tok:
+            return None
+        if secrets.compare_digest(tok, rt.config.api_token):
+            return AuthPrincipal(
+                kind="master",
+                user_id="__master__",
+                username="admin",
+                display_name="Admin",
+                role="admin",
+            )
+        return rt.auth_store.resolve_session(tok)
+
+    def _extract_bearer(authorization: str | None, query_token: str | None) -> str:
+        if authorization and authorization.lower().startswith("bearer "):
+            return authorization[7:].strip()
+        if query_token:
+            return query_token.strip()
+        return ""
+
+    def _client_ip(request: Request) -> str:
+        cf = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for") or ""
+        if cf:
+            return cf.split(",")[0].strip()
+        return request.client.host if request.client else "unknown"
+
+    def require_auth(
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> AuthPrincipal:
+        candidate = _extract_bearer(authorization, token)
+        principal = _resolve_principal(candidate)
+        if principal is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing Bearer token",
+            )
+        return principal
+
+    def require_admin(
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> AuthPrincipal:
+        if not principal.is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Chỉ quản trị viên (admin) mới có quyền thao tác trên máy Hub chính hoặc quản lý người dùng.",
+            )
+        return principal
+
+    def _list_machines_for_principal(principal: AuthPrincipal) -> list[dict[str, Any]]:
+        if principal.is_admin:
+            enrolled = rt.auth_store.list_devices()
+            raw = rt.relay_hub.list_machines(enrolled_devices=enrolled)
+        else:
+            enrolled = rt.auth_store.list_devices(owner_user_id=principal.user_id)
+            raw = rt.relay_hub.list_machines(
+                owner_user_id=principal.user_id,
+                enrolled_devices=enrolled,
+            )
+        return rt._enrich_machines_with_fleet(raw)
+
+    def _hub_machine_entry() -> dict[str, Any]:
+        sys_name = platform.system()
+        os_label = {"Darwin": "macOS", "Linux": "Ubuntu/Linux", "Windows": "Windows"}.get(sys_name, sys_name)
+        pol = rt.fleet_store.get_policy("hub")
+        c_list = rt.fleet_store.clusters_for_machine("hub")
+        g_list = rt.fleet_store.groups_for_machine("hub")
+        merged_names: list[str] = []
+        for item in g_list + c_list:
+            nm = item["name"]
+            if nm and nm not in merged_names:
+                merged_names.append(nm)
+        return {
+            "machine_id": "hub",
+            "name": rt.config.relay_machine_name or socket.gethostname() or "Hub chính",
+            "original_name": socket.gethostname() or "Hub chính",
+            "is_custom_name": False,
+            "is_hub": True,
+            "os": os_label,
+            "hostname": socket.gethostname(),
+            "arch": platform.machine(),
+            "version": __version__,
+            "owner_user_id": "__master__",
+            "owner_username": "admin",
+            "connected": True,
+            "relay_path": "",
+            "collab_mode": pol["collab_mode"],
+            "allow_incoming": bool(pol["allow_incoming"]),
+            "allow_outgoing": bool(pol["allow_outgoing"]),
+            "peer_machine_ids": list(pol["peer_machine_ids"]),
+            "preferred_targets": dict(pol["preferred_targets"]),
+            "notes": pol["notes"],
+            "cluster_ids": [c["cluster_id"] for c in c_list],
+            "group_ids": [g["room_id"] for g in g_list],
+            "group_names": [g["name"] for g in g_list],
+            "cluster_names": merged_names,
+        }
+
+    def _resolve_caller_for_fleet(
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> tuple[AuthPrincipal | None, dict[str, Any] | None]:
+        candidate = _extract_bearer(authorization, token)
+        principal = _resolve_principal(candidate)
+        if principal is not None:
+            return principal, None
+        if candidate.startswith("dev_"):
+            dev = rt.auth_store.resolve_device_token(candidate)
+            if dev is not None:
+                return None, dev
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing Bearer token",
+        )
+
+    def require_remote_worker_access(
+        request: Request,
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> str:
+        """Allows Hub Admin (master/admin usr_) OR a permitted Spoke (dev_...) to invoke `/v1/remote/*` on Hub."""
+        principal, dev = _resolve_caller_for_fleet(authorization, token)
+        source_header = (request.headers.get("x-source-machine-id") or "").strip()
+        if principal is not None:
+            if not principal.is_admin:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Chỉ quản trị viên (admin) mới có quyền gọi Remote Build Worker trực tiếp trên Hub.",
+                )
+            if source_header and source_header != "hub":
+                allowed, reason = rt.fleet_store.can_collaborate(
+                    source_header,
+                    "hub",
+                    source_owner="__master__",
+                    target_owner="__master__",
+                    is_admin=True,
+                )
+                if not allowed:
+                    rt.fleet_store.record_dispatch_log(
+                        source_machine_id=source_header,
+                        target_machine_id="hub",
+                        action="remote_hub",
+                        summary=f"Bị chặn: {reason}",
+                        status="blocked",
+                    )
+                    raise HTTPException(status_code=403, detail=reason)
+            return source_header or "hub"
+
+        assert dev is not None
+        src_id = str(dev["machine_id"])
+        src_owner = str(dev.get("owner_user_id") or "__master__")
+        owner_user = rt.auth_store.get_user(src_owner) if src_owner != "__master__" else None
+        is_owner_admin = src_owner == "__master__" or bool(owner_user and owner_user.get("role") == "admin")
+        allowed, reason = rt.fleet_store.can_collaborate(
+            src_id,
+            "hub",
+            source_owner=src_owner,
+            target_owner="__master__",
+            is_admin=is_owner_admin,
+        )
+        if not allowed:
+            rt.fleet_store.record_dispatch_log(
+                source_machine_id=src_id,
+                target_machine_id="hub",
+                action="remote_hub",
+                summary=f"Bị chặn: {reason}",
+                status="blocked",
+            )
+            raise HTTPException(status_code=403, detail=reason)
+        return src_id
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "agent-command-gateway",
+            "version": __version__,
+        }
+
+    # =========================================================================
+    # Multi-User Authentication, Device Enrollment & Cross-Device Sync API
+    # =========================================================================
+
+    @app.get("/v1/auth/status")
+    async def auth_status() -> dict[str, Any]:
+        user_count = rt.auth_store.count_users()
+        return {
+            "ok": True,
+            "version": __version__,
+            "needs_setup": user_count == 0,
+            "user_count": user_count,
+            "allow_self_register": True if user_count == 0 else rt.auth_store.get_allow_self_register(),
+            "host_display_name": rt.config.host_display_name,
+        }
+
+    @app.post("/v1/auth/register")
+    async def auth_register(req: UserRegisterRequest) -> dict[str, Any]:
+        try:
+            user = rt.auth_store.create_user(
+                username=req.username,
+                password=req.password,
+                display_name=req.display_name,
+                is_self_register=True,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        session_token, expires_at = rt.auth_store.create_session(
+            user_id=user["user_id"],
+            device_name=req.device_name,
+            platform=req.platform,
+        )
+        principal = AuthPrincipal(
+            kind="user",
+            user_id=user["user_id"],
+            username=user["username"],
+            display_name=user["display_name"],
+            role=user["role"],
+        )
+        sync = rt.auth_store.get_sync_profile(user["user_id"])
+        return {
+            "ok": True,
+            "token": session_token,
+            "expires_at": expires_at,
+            "user": user,
+            "sync_profile": sync,
+            "machines": _list_machines_for_principal(principal),
+        }
+
+    @app.post("/v1/auth/login")
+    async def auth_login(req: UserLoginRequest, request: Request) -> dict[str, Any]:
+        try:
+            user = rt.auth_store.authenticate(
+                username=req.username,
+                password=req.password,
+                rate_key=_client_ip(request),
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        session_token, expires_at = rt.auth_store.create_session(
+            user_id=user["user_id"],
+            device_name=req.device_name,
+            platform=req.platform,
+        )
+        principal = AuthPrincipal(
+            kind="user",
+            user_id=user["user_id"],
+            username=user["username"],
+            display_name=user["display_name"],
+            role=user["role"],
+        )
+        sync = rt.auth_store.get_sync_profile(user["user_id"])
+        return {
+            "ok": True,
+            "token": session_token,
+            "expires_at": expires_at,
+            "user": user,
+            "sync_profile": sync,
+            "machines": _list_machines_for_principal(principal),
+        }
+
+    @app.get("/v1/auth/me")
+    async def auth_me(principal: AuthPrincipal = Depends(require_auth)) -> dict[str, Any]:
+        sync = (
+            rt.auth_store.get_sync_profile(principal.user_id)
+            if principal.kind == "user"
+            else {"preferences": {}, "updated_at": ""}
+        )
+        return {
+            "ok": True,
+            "user": principal.to_public_dict(),
+            "allow_self_register": rt.auth_store.get_allow_self_register(),
+            "sync_profile": sync,
+            "machines": _list_machines_for_principal(principal),
+        }
+
+    @app.post("/v1/auth/logout")
+    async def auth_logout(
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        raw_tok = _extract_bearer(authorization, token)
+        if raw_tok.startswith("usr_"):
+            rt.auth_store.revoke_session(raw_tok)
+        return {"ok": True}
+
+    @app.post("/v1/auth/change-password")
+    async def auth_change_password(
+        req: ChangePasswordRequest,
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if principal.kind != "user":
+            raise HTTPException(
+                status_code=400,
+                detail="Đang dùng Master Token của Gateway. Hãy đăng nhập bằng tài khoản User để đổi mật khẩu.",
+            )
+        try:
+            rt.auth_store.change_password(
+                user_id=principal.user_id,
+                current_password=req.current_password,
+                new_password=req.new_password,
+                keep_token_hash=principal.session_token_hash,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {"ok": True}
+
+    @app.post("/v1/auth/device-enroll")
+    async def auth_device_enroll(req: DeviceEnrollRequest, request: Request) -> dict[str, Any]:
+        try:
+            user = rt.auth_store.authenticate(
+                username=req.username,
+                password=req.password,
+                rate_key=_client_ip(request),
+            )
+            enrolled = rt.auth_store.enroll_device(
+                owner_user_id=user["user_id"],
+                machine_id=req.machine_id or req.hostname or req.machine_name,
+                display_name=req.machine_name or req.hostname,
+                os_label=req.os,
+                hostname=req.hostname,
+                arch=req.arch,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        rt.notify_machines_changed()
+        return {
+            "ok": True,
+            "device": enrolled,
+            "user": {
+                "user_id": user["user_id"],
+                "username": user["username"],
+                "display_name": user["display_name"],
+                "role": user["role"],
+            },
+        }
+
+    @app.get("/v1/sync/profile")
+    async def get_sync_profile(principal: AuthPrincipal = Depends(require_auth)) -> dict[str, Any]:
+        sync = (
+            rt.auth_store.get_sync_profile(principal.user_id)
+            if principal.kind == "user"
+            else {"preferences": {}, "updated_at": ""}
+        )
+        return {
+            "ok": True,
+            "user": principal.to_public_dict(),
+            "sync_profile": sync,
+            "machines": _list_machines_for_principal(principal),
+        }
+
+    @app.put("/v1/sync/profile")
+    async def put_sync_profile(
+        req: SyncProfileRequest,
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if principal.kind != "user":
+            return {"ok": True, "sync_profile": {"preferences": {}, "updated_at": ""}}
+        updates = req.model_dump(exclude_none=True)
+        try:
+            sync = rt.auth_store.update_sync_profile(principal.user_id, updates)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        rt.broadcast_global(
+            "sync.updated",
+            {
+                "user_id": principal.user_id,
+                "sync_profile": sync,
+                "machines": _list_machines_for_principal(principal),
+            },
+        )
+        return {"ok": True, "sync_profile": sync}
+
+    @app.get("/v1/admin/users")
+    async def admin_list_users(_: AuthPrincipal = Depends(require_admin)) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "allow_self_register": rt.auth_store.get_allow_self_register(),
+            "users": rt.auth_store.list_users_with_device_counts(),
+        }
+
+    @app.post("/v1/admin/users")
+    async def admin_create_user(
+        req: AdminCreateUserRequest,
+        _: AuthPrincipal = Depends(require_admin),
+    ) -> dict[str, Any]:
+        try:
+            user = rt.auth_store.create_user(
+                username=req.username,
+                password=req.password,
+                display_name=req.display_name,
+                role=req.role,
+                is_self_register=False,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {
+            "ok": True,
+            "user": user,
+            "users": rt.auth_store.list_users_with_device_counts(),
+        }
+
+    @app.patch("/v1/admin/users/{user_id}")
+    async def admin_update_user(
+        user_id: str,
+        req: AdminUpdateUserRequest,
+        _: AuthPrincipal = Depends(require_admin),
+    ) -> dict[str, Any]:
+        try:
+            user = rt.auth_store.update_user(
+                user_id,
+                display_name=req.display_name,
+                role=req.role,
+                is_active=req.is_active,
+                new_password=req.new_password,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {
+            "ok": True,
+            "user": user,
+            "users": rt.auth_store.list_users_with_device_counts(),
+        }
+
+    @app.delete("/v1/admin/users/{user_id}")
+    async def admin_delete_user(
+        user_id: str,
+        principal: AuthPrincipal = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if principal.kind == "user" and principal.user_id == user_id:
+            raise HTTPException(status_code=400, detail="Không thể tự xóa tài khoản đang đăng nhập.")
+        try:
+            revoked_machines = rt.auth_store.delete_user(user_id)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        for mid in revoked_machines:
+            await rt.relay_hub.disconnect_machine(mid)
+        rt.notify_machines_changed()
+        return {
+            "ok": True,
+            "users": rt.auth_store.list_users_with_device_counts(),
+        }
+
+    @app.put("/v1/admin/auth-settings")
+    async def admin_update_auth_settings(
+        req: AuthSettingsRequest,
+        _: AuthPrincipal = Depends(require_admin),
+    ) -> dict[str, Any]:
+        enabled = rt.auth_store.set_allow_self_register(req.allow_self_register)
+        return {"ok": True, "allow_self_register": enabled}
+
+    @app.get("/v1/host")
+    async def host_info(principal: AuthPrincipal = Depends(require_auth)) -> dict[str, Any]:
+        sys_name = platform.system()
+        os_label = {"Darwin": "macOS", "Linux": "Ubuntu/Linux", "Windows": "Windows"}.get(sys_name, sys_name)
+        return {
+            "hostname": socket.gethostname(),
+            "display_name": rt.config.host_display_name,
+            "os": os_label,
+            "arch": platform.machine(),
+            "version": __version__,
+            "public_url": rt.config.public_tunnel_url,
+            "approval_mode": rt.config.approval_mode,
+            "can_control_local_host": principal.is_admin,
+            "user": principal.to_public_dict(),
+        }
+
+    @app.put("/v1/host/name", dependencies=[Depends(require_admin)])
+    async def rename_host(req: RenameMachineRequest) -> dict[str, Any]:
+        display_name = rt.config.set_host_display_name(req.name)
+        rt.notify_machines_changed()
+        return {
+            "ok": True,
+            "hostname": socket.gethostname(),
+            "display_name": display_name,
+        }
+
+    @app.get("/v1/settings/approval", dependencies=[Depends(require_auth)])
+    async def get_approval_settings() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "mode": rt.config.approval_mode,
+            "auto_approve": rt.config.approval_mode != "manual",
+        }
+
+    @app.put("/v1/settings/approval", dependencies=[Depends(require_admin)])
+    async def update_approval_settings(req: ApprovalSettingsRequest) -> dict[str, Any]:
+        mode = rt.config.set_approval_mode(req.mode)
+        auto_resolved = 0
+        if mode != "manual":
+            pending = await rt.bus.list_approvals()
+            for item in pending:
+                if rt.config.should_auto_approve(item.command, item.title):
+                    adapter = rt.adapter_for(item.engine)
+                    ok = await adapter.respond_approval(item.request_id, "always")
+                    if not ok:
+                        await rt.bus.resolve_approval(item.request_id)
+                    auto_resolved += 1
+        return {
+            "ok": True,
+            "mode": mode,
+            "auto_approve": mode != "manual",
+            "auto_resolved": auto_resolved,
+        }
+
+    @app.get("/v1/engines", dependencies=[Depends(require_auth)])
+    async def list_engines(compact: bool = Query(default=False)) -> dict[str, Any]:
+        engines = await asyncio.gather(
+            rt.antigravity.get_status(),
+            rt.hermes.get_status(),
+            rt.harness.get_status(),
+        )
+        dumped = []
+        for e in engines:
+            item = e.model_dump()
+            if compact and item.get("id") == "hermes" and len(item.get("models") or []) > 45:
+                item["models"] = item["models"][:45]
+            dumped.append(item)
+        return {"engines": dumped}
+
+    @app.post("/v1/engines/{engine}/reconnect", dependencies=[Depends(require_admin)])
+    async def reconnect_engine(engine: EngineId) -> dict[str, Any]:
+        adapter = rt.adapter_for(engine)
+        if hasattr(adapter, "reconnect"):
+            await adapter.reconnect()
+        if engine == "antigravity":
+            await rt.antigravity._probe_auth_status(force=True)
+            rt.antigravity.trigger_quota_refresh()
+        status_obj = await adapter.get_status()
+        return {"ok": True, "engine": status_obj.model_dump()}
+
+    @app.get("/v1/antigravity/profiles", dependencies=[Depends(require_admin)])
+    async def list_antigravity_profiles() -> dict[str, Any]:
+        return {"ok": True, **rt.antigravity.list_profiles()}
+
+    @app.post("/v1/antigravity/profiles", dependencies=[Depends(require_admin)])
+    async def create_antigravity_profile(req: CreateAntigravityProfileRequest) -> dict[str, Any]:
+        try:
+            return await rt.antigravity.create_profile(req.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/antigravity/profiles/login/start", dependencies=[Depends(require_admin)])
+    async def start_staged_antigravity_login() -> dict[str, Any]:
+        try:
+            return await rt.antigravity.start_staged_remote_login()
+        except RuntimeError as exc:
+            print(f"[antigravity] staged login/start failed: {exc}", flush=True)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/v1/antigravity/profiles/login/complete", dependencies=[Depends(require_admin)])
+    async def complete_staged_antigravity_login(req: CompleteAntigravityLoginRequest) -> dict[str, Any]:
+        try:
+            return await rt.antigravity.complete_staged_remote_login(req.flow_id, req.code)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            print(f"[antigravity] staged login/complete failed: {exc}", flush=True)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.patch("/v1/antigravity/profiles/{profile_id}", dependencies=[Depends(require_admin)])
+    async def rename_antigravity_profile(
+        profile_id: str,
+        req: RenameAntigravityProfileRequest,
+    ) -> dict[str, Any]:
+        try:
+            return await rt.antigravity.rename_profile(profile_id, req.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/v1/antigravity/profiles/{profile_id}", dependencies=[Depends(require_admin)])
+    async def delete_antigravity_profile(profile_id: str) -> dict[str, Any]:
+        try:
+            return await rt.antigravity.delete_profile(profile_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/antigravity/profiles/{profile_id}/activate", dependencies=[Depends(require_admin)])
+    async def activate_antigravity_profile(profile_id: str) -> dict[str, Any]:
+        try:
+            return await rt.antigravity.activate_profile(profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/v1/antigravity/profiles/{profile_id}/login/start", dependencies=[Depends(require_admin)])
+    async def start_antigravity_profile_login(profile_id: str) -> dict[str, Any]:
+        try:
+            return await rt.antigravity.start_remote_login(profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            print(f"[antigravity] login/start failed ({profile_id}): {exc}", flush=True)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/v1/antigravity/profiles/{profile_id}/login/complete", dependencies=[Depends(require_admin)])
+    async def complete_antigravity_profile_login(
+        profile_id: str,
+        req: CompleteAntigravityLoginRequest,
+    ) -> dict[str, Any]:
+        try:
+            return await rt.antigravity.complete_remote_login(profile_id, req.flow_id, req.code)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            print(f"[antigravity] login/complete failed ({profile_id}): {exc}", flush=True)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/v1/antigravity/profiles/login/cancel", dependencies=[Depends(require_admin)])
+    async def cancel_antigravity_profile_login(req: CancelAntigravityLoginRequest) -> dict[str, Any]:
+        return await rt.antigravity.cancel_remote_login(req.flow_id)
+
+    @app.post("/v1/antigravity/profiles/{profile_id}/logout", dependencies=[Depends(require_admin)])
+    async def logout_antigravity_profile(profile_id: str) -> dict[str, Any]:
+        try:
+            return await rt.antigravity.logout_profile(profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/v1/quota", dependencies=[Depends(require_auth)])
+    async def get_quota(
+        engine: EngineId | None = Query(default=None),
+        session_id: str | None = Query(default=None),
+        profile: str | None = Query(default=None),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        targets: list[EngineId] = [engine] if engine else ["antigravity", "hermes", "harness"]
+
+        async def _one(eid: EngineId) -> Any:
+            if eid == "antigravity":
+                return await rt.antigravity.get_quota(force=refresh)
+            if eid == "hermes":
+                return await rt.hermes.get_quota(session_id=session_id, profile=profile)
+            return await rt.harness.get_quota(session_id=session_id)
+
+        results = await asyncio.gather(*(_one(eid) for eid in targets), return_exceptions=True)
+        items = [r.model_dump() for r in results if not isinstance(r, Exception)]
+        return {"quotas": items}
+
+    @app.get("/v1/bootstrap")
+    async def bootstrap(
+        limit: int = Query(default=40, ge=1, le=200),
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        host_obj = await host_info(principal=principal)
+        machines = _list_machines_for_principal(principal)
+        if not principal.is_admin:
+            return {
+                "ok": True,
+                "host": host_obj,
+                "approval_mode": rt.config.approval_mode,
+                "engines": [],
+                "workspaces": [],
+                "approvals": [],
+                "sessions": [],
+                "machines": machines,
+                "quotas": [],
+                "antigravity_profiles": {"active_profile_id": "default", "profiles": []},
+            }
+        engines_res, ws_res, apr_res, sess_res, quota_res = await asyncio.gather(
+            list_engines(compact=True),
+            list_workspaces(),
+            list_approvals(),
+            list_sessions(engine=None, profile=None, cwd=None, limit=limit),
+            get_quota(engine=None, session_id=None, profile=None, refresh=False),
+        )
+        return {
+            "ok": True,
+            "host": host_obj,
+            "approval_mode": rt.config.approval_mode,
+            "engines": engines_res.get("engines") or [],
+            "workspaces": ws_res.get("workspaces") or [],
+            "approvals": apr_res.get("approvals") or [],
+            "sessions": sess_res.get("sessions") or [],
+            "machines": machines,
+            "quotas": quota_res.get("quotas") or [],
+            "antigravity_profiles": rt.antigravity.list_profiles(),
+        }
+
+    @app.get("/v1/workspaces", dependencies=[Depends(require_auth)])
+    async def list_workspaces() -> dict[str, Any]:
+        items: list[WorkspaceInfo] = []
+        seen: set[str] = set()
+        for root in rt.config.workspace_roots:
+            if not root.exists() or not root.is_dir():
+                continue
+            r_str = str(root)
+            if r_str not in seen:
+                seen.add(r_str)
+                items.append(WorkspaceInfo(name=root.name or r_str, path=r_str, has_git=(root / ".git").exists(), kind="root"))
+            try:
+                children = sorted(root.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for child in children:
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                c_str = str(child.resolve())
+                if c_str in seen:
+                    continue
+                seen.add(c_str)
+                items.append(
+                    WorkspaceInfo(
+                        name=child.name,
+                        path=c_str,
+                        has_git=(child / ".git").exists(),
+                        kind="project",
+                    )
+                )
+        return {"workspaces": [w.model_dump() for w in items[:80]]}
+
+    @app.get("/v1/workspaces/git", dependencies=[Depends(require_auth)])
+    async def workspace_git_status(cwd: str = Query(...)) -> dict[str, Any]:
+        candidate = Path(cwd).expanduser().resolve()
+        if candidate == Path.home().resolve():
+            return {"is_git": False, "branch": "", "changed_count": 0, "files": []}
+        try:
+            target = rt.config.resolve_workspace(cwd)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not (target / ".git").exists():
+            return {"is_git": False, "branch": "", "changed_count": 0, "files": []}
+
+        async def _run_git(*args: str) -> tuple[int, str]:
+            git_kwargs: dict[str, Any] = {
+                "stdin": asyncio.subprocess.DEVNULL,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if sys.platform == "win32":
+                git_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            proc = await asyncio.create_subprocess_exec(
+                "git",
+                "-C",
+                str(target),
+                *args,
+                **git_kwargs,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                return 1, ""
+            return proc.returncode or 0, out.decode("utf-8", errors="replace")
+
+        rc_b, branch_out = await _run_git("rev-parse", "--abbrev-ref", "HEAD")
+        rc_s, status_out = await _run_git("status", "--short")
+        branch = branch_out.strip() if rc_b == 0 else ""
+        files = []
+        if rc_s == 0:
+            for line in status_out.splitlines():
+                if len(line) >= 4:
+                    files.append({"status": line[:2].strip() or "?", "path": line[3:].strip()})
+        return {
+            "is_git": True,
+            "branch": branch,
+            "changed_count": len(files),
+            "files": files[:60],
+        }
+
+    @app.get("/v1/ide/conversations", dependencies=[Depends(require_auth)])
+    async def list_ide_conversations() -> dict[str, Any]:
+        convs = await rt.antigravity.list_ide_conversations()
+        return {"conversations": convs}
+
+    def _resolve_existing_cwd(cwd: str | None, *, fallback_to_default: bool) -> str | None:
+        if not cwd:
+            return None
+        try:
+            return str(rt.config.resolve_workspace(cwd))
+        except (PermissionError, ValueError):
+            return str(rt.config.resolve_workspace(None)) if fallback_to_default else None
+
+    @app.get("/v1/sessions", dependencies=[Depends(require_auth)])
+    async def list_sessions(
+        engine: EngineId | None = Query(default=None),
+        profile: str | None = Query(default=None),
+        cwd: str | None = Query(default=None),
+        limit: int = Query(default=150, ge=1, le=300),
+    ) -> dict[str, Any]:
+        resolved_cwd = _resolve_existing_cwd(cwd, fallback_to_default=False)
+        stored = rt.store.list_sessions(
+            engine=engine,
+            profile=profile,
+            cwd=resolved_cwd,
+            limit=limit,
+        )
+        merged: dict[str, dict[str, Any]] = {s["session_id"]: s for s in stored}
+
+        target_engines: list[EngineId] = [engine] if engine else ["antigravity", "hermes", "harness"]
+        live_lists = await asyncio.gather(
+            *(rt.adapter_for(eng).list_sessions(cwd=resolved_cwd, profile=profile) for eng in target_engines),
+            return_exceptions=True,
+        )
+        for live in live_lists:
+            if not isinstance(live, list):
+                continue
+            for item in live:
+                sid = str(item.get("session_id") or "")
+                if not sid:
+                    continue
+                prev = merged.get(sid)
+                if prev:
+                    if not item.get("cwd") and prev.get("cwd"):
+                        item["cwd"] = prev["cwd"]
+                    if (
+                        not item.get("title")
+                        or item["title"].startswith(sid)
+                        or item["title"] == "DeepSeek Harness Session"
+                    ) and prev.get("title"):
+                        item["title"] = prev["title"]
+                    if not item.get("updated_at") and prev.get("updated_at"):
+                        item["updated_at"] = prev["updated_at"]
+                    if not item.get("last_message_preview") and prev.get("last_message_preview"):
+                        item["last_message_preview"] = prev["last_message_preview"]
+                merged[sid] = item
+
+        ordered = sorted(merged.values(), key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+        return {"sessions": ordered[:limit]}
+
+    @app.post("/v1/sync", dependencies=[Depends(require_auth)])
+    async def sync_all_engines(
+        cwd: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        res = await list_sessions(engine=None, profile=None, cwd=cwd, limit=200)
+        sessions = res.get("sessions") or []
+        counts = {"antigravity": 0, "hermes": 0, "harness": 0}
+        for s in sessions:
+            eng = str(s.get("engine") or "")
+            if eng in counts:
+                counts[eng] += 1
+        return {
+            "ok": True,
+            "total": len(sessions),
+            "counts": counts,
+            "sessions": sessions,
+        }
+
+    @app.post("/v1/sessions", dependencies=[Depends(require_admin)])
+    async def create_session(req: CreateSessionRequest) -> dict[str, Any]:
+        raw_cwd = (req.cwd or "").strip()
+        is_cross_os_cwd = False
+        if raw_cwd:
+            looks_win = len(raw_cwd) >= 2 and raw_cwd[1] == ":" and raw_cwd[0].isalpha()
+            looks_posix_home = raw_cwd.startswith(("/Users/", "/home/"))
+            is_cross_os_cwd = (sys.platform == "win32" and looks_posix_home) or (
+                sys.platform != "win32" and looks_win
+            )
+        try:
+            cwd = str(rt.config.resolve_workspace(None if is_cross_os_cwd else req.cwd))
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        adapter = rt.adapter_for(req.engine)
+        try:
+            res = await adapter.create_session(
+                cwd,
+                title=req.title,
+                profile=req.profile,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+            sess = res.get("session") or {}
+            if sess.get("session_id"):
+                rt.store.upsert_session(
+                    session_id=str(sess["session_id"]),
+                    engine=req.engine,
+                    title=str(sess.get("title") or req.title or "Session"),
+                    cwd=str(sess.get("cwd") or cwd),
+                    profile=req.profile,
+                    model=req.model,
+                    status=str(sess.get("status") or "idle"),
+                )
+                rt.broadcast_global(
+                    "sessions.updated",
+                    {
+                        "reason": "created",
+                        "session_id": str(sess["session_id"]),
+                        "engine": req.engine,
+                    },
+                )
+            return res
+        except AcpSessionBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.delete("/v1/sessions/{engine}/{session_id}", dependencies=[Depends(require_admin)])
+    async def delete_session(engine: EngineId, session_id: str) -> dict[str, Any]:
+        removed = rt.store.delete_session(session_id)
+        rt.broadcast_global(
+            "sessions.updated",
+            {"reason": "deleted", "session_id": session_id, "engine": engine},
+        )
+        return {"ok": True, "removed": removed, "session_id": session_id}
+
+    @app.get("/v1/sessions/{engine}/{session_id}/messages", dependencies=[Depends(require_auth)])
+    async def get_session_messages(
+        engine: EngineId,
+        session_id: str,
+        profile: str | None = Query(default=None),
+        after_seq: int = Query(default=0),
+        include_history: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        adapter = rt.adapter_for(engine)
+        history: list[dict[str, Any]] = []
+        if after_seq == 0 and include_history and hasattr(adapter, "get_session_messages"):
+            try:
+                history = await adapter.get_session_messages(session_id, profile=profile)
+            except Exception:
+                history = []
+        latest_seq = await rt.bus.latest_seq(session_id)
+        is_running_now = bool(
+            hasattr(adapter, "is_session_running") and adapter.is_session_running(session_id)
+        )
+        is_bridged = session_id in (getattr(adapter, "_session_aliases", None) or {})
+        if after_seq == 0 and history:
+            if is_running_now or is_bridged:
+                events_raw = await rt.bus.replay_recent_tail(session_id, max_events=600)
+            else:
+                events_raw = []
+        else:
+            events_raw = await rt.bus.replay_since(session_id, after_seq=after_seq)
+        events = [ev.model_dump() for ev in events_raw]
+        return {"history": history, "events": events, "latest_seq": latest_seq}
+
+    @app.post("/v1/sessions/{engine}/{session_id}/attachments", dependencies=[Depends(require_admin)])
+    async def upload_attachment(
+        engine: EngineId,
+        session_id: str,
+        file: UploadFile = File(...),
+        cwd: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt.adapter_for(engine)
+        resolved_cwd = _resolve_existing_cwd(cwd, fallback_to_default=True)
+        safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", session_id).strip("._-") or "session"
+        raw_name = Path(file.filename or "upload.bin").name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._-") or "upload.bin"
+
+        base_dir = (
+            Path(resolved_cwd) / ".agent-attachments" / safe_sid
+            if resolved_cwd and Path(resolved_cwd).is_dir()
+            else rt.config.state_dir / "attachments" / safe_sid
+        )
+        base_dir.mkdir(parents=True, exist_ok=True)
+        att_id = secrets.token_hex(6)
+        dest = base_dir / f"{att_id}_{safe_name}"
+
+        max_bytes = 25 * 1024 * 1024
+        total = 0
+        with dest.open("wb") as out_f:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(status_code=413, detail="Tệp đính kèm vượt quá 25 MB.")
+                out_f.write(chunk)
+
+        guessed_mime = mimetypes.guess_type(safe_name)[0]
+        mime = guessed_mime or file.content_type or "application/octet-stream"
+        ext = dest.suffix.lower()
+        is_image = mime.startswith("image/") or ext in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic"}
+        att = AttachmentRef(
+            attachment_id=att_id,
+            filename=safe_name,
+            path=str(dest),
+            mime_type=mime,
+            size_bytes=total,
+            is_image=is_image,
+        )
+        return {"ok": True, "attachment": att.model_dump()}
+
+    @app.post("/v1/sessions/{engine}/{session_id}/prompt", dependencies=[Depends(require_admin)])
+    async def send_prompt(
+        engine: EngineId,
+        session_id: str,
+        req: SendPromptRequest,
+        cwd: str | None = Query(default=None),
+        profile: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        raw_prompt = req.prompt.strip()
+        if not raw_prompt and not req.attachments:
+            raise HTTPException(status_code=400, detail="Cần nhập nội dung hoặc đính kèm tệp/ảnh.")
+
+        resolved_cwd = _resolve_existing_cwd(cwd, fallback_to_default=True)
+        adapter = rt.adapter_for(engine)
+        if hasattr(adapter, "is_session_running") and adapter.is_session_running(session_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Phiên AI đang xử lý tác vụ trước đó. Hãy chờ xong hoặc bấm Dừng trước khi gửi lệnh mới.",
+            )
+        display_text = raw_prompt or f"[Đã gửi {len(req.attachments)} tệp đính kèm]"
+        effective_prompt = raw_prompt
+        if req.attachments:
+            att_lines = [
+                f"- {a.filename} ({a.mime_type}, {a.size_bytes} bytes): {a.path}"
+                for a in req.attachments
+            ]
+            instruction = raw_prompt or "Hãy kiểm tra, đọc nội dung hoặc phân tích các tệp/ảnh đính kèm sau và phản hồi chi tiết."
+            effective_prompt = (
+                f"{instruction}\n\n"
+                f"[Tệp / Ảnh đính kèm đã được lưu sẵn trên máy tại:]\n"
+                + "\n".join(att_lines)
+            )
+
+        rt.store.upsert_session(
+            session_id=session_id,
+            engine=engine,
+            title="",
+            cwd=resolved_cwd or "",
+            profile=profile,
+            model=req.model,
+            status="running",
+        )
+        rt.broadcast_global(
+            "sessions.updated",
+            {
+                "reason": "prompt_started",
+                "session_id": session_id,
+                "engine": engine,
+                "status": "running",
+            },
+        )
+        await rt.bus.publish(
+            session_id,
+            engine,
+            "user.message",
+            {
+                "text": display_text,
+                "attachments": [a.model_dump() for a in req.attachments],
+            },
+        )
+        try:
+            return await adapter.start_prompt(
+                session_id,
+                effective_prompt,
+                cwd=resolved_cwd,
+                profile=profile,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+        except AcpSessionBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            msg = str(exc)
+            if engine in ("antigravity", "harness") and is_acp_auth_or_connection_error(exc):
+                msg = (
+                    f"Lỗi kết nối/xác thực ACP ({msg}). "
+                    "Nếu bạn vừa đổi tài khoản, hãy bấm 'Làm mới kết nối ACP' hoặc chạy 'agy login' trên máy chủ."
+                )
+            await rt.bus.publish(session_id, engine, "error", {"message": msg})
+            await rt.bus.publish(session_id, engine, "done", {"stop_reason": "error"})
+            raise HTTPException(status_code=502, detail=msg) from exc
+
+    @app.post("/v1/sessions/{engine}/{session_id}/steer", dependencies=[Depends(require_admin)])
+    async def steer_session(engine: EngineId, session_id: str, req: SteerRequest) -> dict[str, Any]:
+        if engine != "hermes":
+            raise HTTPException(status_code=400, detail="Live steer is supported on Hermes sessions")
+        ok = await rt.hermes.steer_session(session_id, req.text)
+        if not ok:
+            raise HTTPException(status_code=409, detail="Session has no active steerable run")
+        await rt.bus.publish(session_id, engine, "user.steer", {"text": req.text})
+        return {"ok": True}
+
+    @app.post("/v1/sessions/{engine}/{session_id}/stop", dependencies=[Depends(require_admin)])
+    async def stop_session(engine: EngineId, session_id: str) -> dict[str, Any]:
+        adapter = rt.adapter_for(engine)
+        was_running_in_adapter = hasattr(adapter, "is_session_running") and adapter.is_session_running(session_id)
+        was_running_in_store = (rt.store.get_session(session_id) or {}).get("status") == "running"
+        ok = await adapter.stop_session(session_id)
+        if not was_running_in_adapter and was_running_in_store:
+            rt.store.update_session_status(session_id, "idle")
+            await rt.bus.publish(
+                session_id,
+                engine,
+                "message.delta",
+                {"delta": "\n\n⏹ Phiên làm việc đã được dừng theo yêu cầu."},
+            )
+            await rt.bus.publish(session_id, engine, "done", {"stop_reason": "cancelled"})
+        rt.broadcast_global(
+            "sessions.updated",
+            {
+                "reason": "session_stopped",
+                "session_id": session_id,
+                "engine": engine,
+                "status": "idle",
+            },
+        )
+        return {"ok": ok}
+
+    @app.get("/v1/approvals", dependencies=[Depends(require_auth)])
+    async def list_approvals(session_id: str | None = Query(default=None)) -> dict[str, Any]:
+        items = await rt.bus.list_approvals(session_id=session_id)
+        return {"approvals": [a.model_dump() for a in items]}
+
+    @app.post("/v1/approvals/{request_id}/respond", dependencies=[Depends(require_admin)])
+    async def respond_approval(request_id: str, req: ApprovalReplyRequest) -> dict[str, Any]:
+        approval = await rt.bus.get_approval(request_id)
+        if not approval:
+            # Idempotent cleanup: never throw noisy 404 popups on mobile if already resolved/timed out.
+            return {
+                "ok": True,
+                "request_id": request_id,
+                "choice": req.choice,
+                "already_resolved": True,
+            }
+        adapter = rt.adapter_for(approval.engine)
+        ok = await adapter.respond_approval(request_id, req.choice)
+        if not ok:
+            await rt.bus.resolve_approval(request_id)
+            return {
+                "ok": True,
+                "request_id": request_id,
+                "choice": req.choice,
+                "already_resolved": True,
+            }
+        return {"ok": True, "request_id": request_id, "choice": req.choice, "already_resolved": False}
+
+    @app.get("/v1/sessions/{session_id}/events", dependencies=[Depends(require_auth)])
+    async def stream_session_sse(session_id: str, after_seq: int = Query(default=0)) -> StreamingResponse:
+        async def event_gen():
+            async for ev in rt.bus.subscribe(session_id, after_seq=after_seq):
+                yield f"id: {ev.seq}\nevent: {ev.type}\ndata: {ev.model_dump_json()}\n\n"
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.websocket("/ws/events")
+    async def global_events_ws(websocket: WebSocket) -> None:
+        auth_header = websocket.headers.get("authorization", "")
+        query_token = websocket.query_params.get("token", "")
+        candidate = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else query_token.strip()
+        await _run_global_ws_stream(
+            candidate_token=candidate,
+            accept_cb=websocket.accept,
+            reject_cb=lambda code: websocket.close(code=code),
+            send_text_cb=websocket.send_text,
+            recv_text_cb=websocket.receive_text,
+        )
+
+    @app.websocket("/ws/sessions/{session_id}")
+    async def stream_session_ws(websocket: WebSocket, session_id: str, after_seq: int = Query(default=0)) -> None:
+        auth_header = websocket.headers.get("authorization", "")
+        query_token = websocket.query_params.get("token", "")
+        candidate = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else query_token.strip()
+        await _run_session_ws_stream(
+            rt,
+            session_id=session_id,
+            after_seq=after_seq,
+            candidate_token=candidate,
+            accept_cb=websocket.accept,
+            reject_cb=lambda code: websocket.close(code=code),
+            send_text_cb=websocket.send_text,
+            recv_text_cb=websocket.receive_text,
+        )
+
+    @app.websocket("/relay/connect")
+    async def relay_spoke_connect(websocket: WebSocket) -> None:
+        await rt.relay_hub.handle_spoke_connection(
+            websocket,
+            expected_token=rt.config.api_token,
+            auth_store=rt.auth_store,
+        )
+
+    @app.get("/v1/relay/machines")
+    async def list_relay_machines(principal: AuthPrincipal = Depends(require_auth)) -> dict[str, Any]:
+        return {"machines": _list_machines_for_principal(principal)}
+
+    @app.put("/v1/relay/machines/{machine_id}/name")
+    async def rename_relay_machine(
+        machine_id: str,
+        req: RenameMachineRequest,
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        cleaned_id = machine_id.strip()
+        if not cleaned_id:
+            raise HTTPException(status_code=400, detail="machine_id is required")
+        live_conn = rt.relay_hub.get(cleaned_id)
+        if not rt.auth_store.can_access_machine(
+            principal,
+            cleaned_id,
+            live_owner_user_id=live_conn.owner_user_id if live_conn else None,
+        ):
+            raise HTTPException(status_code=403, detail="Bạn không có quyền đổi tên máy này.")
+        rt.auth_store.update_device_name(cleaned_id, req.name)
+        updated = rt.relay_hub.set_machine_alias(cleaned_id, req.name)
+        return {
+            "ok": True,
+            "machine": updated,
+            "machines": _list_machines_for_principal(principal),
+        }
+
+    @app.delete("/v1/relay/machines/{machine_id}")
+    async def delete_relay_machine(
+        machine_id: str,
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        cleaned_id = machine_id.strip()
+        if not cleaned_id:
+            raise HTTPException(status_code=400, detail="machine_id is required")
+        try:
+            removed = rt.auth_store.delete_device(cleaned_id, caller=principal)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        if removed:
+            await rt.relay_hub.disconnect_machine(cleaned_id)
+            rt.notify_machines_changed()
+        return {
+            "ok": True,
+            "removed": removed,
+            "machines": _list_machines_for_principal(principal),
+        }
+
+    def _authorize_relay_forward(
+        machine_id: str,
+        *,
+        candidate_token: str,
+        is_health_check: bool = False,
+    ) -> str | None:
+        """Authorizes a client request to `/relay/m/{machine_id}/*` and returns an optional
+        spoke bearer token to inject when forwarding."""
+        conn = rt.relay_hub.get(machine_id)
+        enrolled = rt.auth_store.get_device(machine_id)
+        owner_id = (
+            conn.owner_user_id
+            if conn is not None
+            else (str(enrolled["owner_user_id"]) if enrolled else None)
+        )
+        is_enrolled_device = bool(owner_id and owner_id != "__master__")
+
+        if is_health_check:
+            return None
+
+        if candidate_token.startswith("usr_"):
+            principal = rt.auth_store.resolve_session(candidate_token)
+            if principal is None:
+                raise HTTPException(status_code=401, detail="Phiên đăng nhập không hợp lệ hoặc đã hết hạn.")
+            if not rt.auth_store.can_access_machine(
+                principal,
+                machine_id,
+                live_owner_user_id=owner_id,
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Bạn không có quyền truy cập thiết bị của người dùng khác.",
+                )
+            if conn is not None and conn.spoke_token:
+                return conn.spoke_token
+            if enrolled and enrolled.get("device_token"):
+                return str(enrolled["device_token"])
+            return rt.config.api_token
+
+        if candidate_token.startswith("dev_"):
+            src_dev = rt.auth_store.resolve_device_token(candidate_token)
+            if src_dev is None:
+                raise HTTPException(status_code=401, detail="Device token không hợp lệ.")
+            src_mid = str(src_dev["machine_id"])
+            src_owner = str(src_dev.get("owner_user_id") or "__master__")
+            owner_user = rt.auth_store.get_user(src_owner) if src_owner != "__master__" else None
+            is_owner_admin = src_owner == "__master__" or bool(owner_user and owner_user.get("role") == "admin")
+            allowed, reason = rt.fleet_store.can_collaborate(
+                src_mid,
+                machine_id,
+                source_owner=src_owner,
+                target_owner=owner_id or "__master__",
+                is_admin=is_owner_admin,
+            )
+            if not allowed:
+                rt.fleet_store.record_dispatch_log(
+                    source_machine_id=src_mid,
+                    target_machine_id=machine_id,
+                    action="relay_dispatch",
+                    summary=f"Bị chặn: {reason}",
+                    status="blocked",
+                )
+                raise HTTPException(status_code=403, detail=reason)
+            if conn is not None and conn.spoke_token:
+                return conn.spoke_token
+            if enrolled and enrolled.get("device_token"):
+                return str(enrolled["device_token"])
+            return rt.config.api_token
+
+        if is_enrolled_device:
+            # Master Hub token can administer any enrolled machine; spoke's own token also works
+            if candidate_token and secrets.compare_digest(candidate_token, rt.config.api_token):
+                if conn is not None and conn.spoke_token:
+                    return conn.spoke_token
+                if enrolled and enrolled.get("device_token"):
+                    return str(enrolled["device_token"])
+            expected_spoke = (
+                conn.spoke_token
+                if (conn is not None and conn.spoke_token)
+                else str((enrolled or {}).get("device_token") or "")
+            )
+            if candidate_token and expected_spoke and secrets.compare_digest(candidate_token, expected_spoke):
+                return expected_spoke
+            raise HTTPException(status_code=401, detail="Cần đăng nhập tài khoản chủ sở hữu thiết bị này.")
+
+        # Legacy master-connected spoke: pass client headers straight through untouched
+        return None
+
+    @app.websocket("/relay/m/{machine_id}/ws/{ws_path:path}")
+    async def relay_client_ws(websocket: WebSocket, machine_id: str, ws_path: str) -> None:
+        auth_h = websocket.headers.get("authorization", "")
+        q_tok = websocket.query_params.get("token", "")
+        candidate = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else q_tok.strip()
+        try:
+            override_tok = _authorize_relay_forward(machine_id, candidate_token=candidate)
+        except HTTPException as exc:
+            await websocket.close(code=4403 if exc.status_code == 403 else 4401)
+            return
+        await rt.relay_hub.bridge_client_websocket(
+            machine_id,
+            websocket,
+            path=f"/ws/{ws_path}",
+            query=websocket.url.query,
+            headers=dict(websocket.headers),
+            override_bearer_token=override_tok,
+        )
+
+    @app.api_route(
+        "/relay/m/{machine_id}/{subpath:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    )
+    async def relay_http_proxy(machine_id: str, subpath: str, request: Request) -> Response:
+        clean_sub = subpath.lstrip("/")
+        is_health = request.method == "OPTIONS" or clean_sub == "health"
+        candidate = _extract_bearer(
+            request.headers.get("authorization"),
+            request.query_params.get("token"),
+        )
+        override_tok = _authorize_relay_forward(
+            machine_id,
+            candidate_token=candidate,
+            is_health_check=is_health,
+        )
+
+        # Enforce Fleet collaboration policy whenever a cross-machine dispatch header is provided
+        source_machine_id = (request.headers.get("x-source-machine-id") or "").strip()
+        is_cross_dispatch = bool(source_machine_id and source_machine_id != machine_id)
+        is_controlled_op = clean_sub.startswith("v1/remote/") or (
+            clean_sub.startswith("v1/sessions/") and clean_sub.endswith("/prompt")
+        )
+        if is_cross_dispatch and is_controlled_op:
+            target_conn = rt.relay_hub.get(machine_id)
+            target_enrolled = rt.auth_store.get_device(machine_id)
+            target_owner = (
+                target_conn.owner_user_id
+                if target_conn is not None
+                else (str(target_enrolled["owner_user_id"]) if target_enrolled else "__master__")
+            )
+            src_enrolled = rt.auth_store.get_device(source_machine_id)
+            src_owner = (
+                str(src_enrolled["owner_user_id"])
+                if src_enrolled
+                else "__master__"
+            )
+            principal = _resolve_principal(candidate)
+            is_admin_caller = bool(principal and principal.is_admin)
+            allowed, reason = rt.fleet_store.can_collaborate(
+                source_machine_id,
+                machine_id,
+                source_owner=src_owner,
+                target_owner=target_owner,
+                is_admin=is_admin_caller,
+            )
+            if not allowed:
+                rt.fleet_store.record_dispatch_log(
+                    source_machine_id=source_machine_id,
+                    target_machine_id=machine_id,
+                    action=clean_sub.split("/")[-1] or "remote",
+                    summary=f"Bị chặn: {reason}",
+                    status="blocked",
+                )
+                raise HTTPException(status_code=403, detail=reason)
+
+        body = await request.body()
+        t0 = asyncio.get_running_loop().time()
+        status_code, resp_headers, resp_body = await rt.relay_hub.forward_http(
+            machine_id,
+            method=request.method,
+            path=f"/{subpath}",
+            query=request.url.query,
+            headers=dict(request.headers),
+            body=body,
+            override_bearer_token=override_tok,
+        )
+        if is_cross_dispatch and is_controlled_op:
+            should_log = (
+                clean_sub == "v1/remote/exec"
+                or clean_sub.endswith("/prompt")
+                or (clean_sub == "v1/remote/files/upload" and request.query_params.get("finish") == "true")
+                or (clean_sub == "v1/remote/files/download" and request.query_params.get("offset", "0") == "0")
+            )
+            if should_log:
+                elapsed_ms = int((asyncio.get_running_loop().time() - t0) * 1000)
+                summary = clean_sub
+                if clean_sub == "v1/remote/exec" and body:
+                    with suppress(Exception):
+                        summary = str(json.loads(body.decode("utf-8")).get("command") or clean_sub)[:180]
+                elif clean_sub.startswith("v1/remote/files/"):
+                    summary = f"{clean_sub.split('/')[-1]} {request.query_params.get('path', '')}"[:180]
+                elif clean_sub.endswith("/prompt") and body:
+                    with suppress(Exception):
+                        summary = f"delegate: {str(json.loads(body.decode('utf-8')).get('prompt') or '')[:160]}"
+                rt.fleet_store.record_dispatch_log(
+                    source_machine_id=source_machine_id,
+                    target_machine_id=machine_id,
+                    action=clean_sub.split("/")[-1] or "remote",
+                    summary=summary,
+                    status="ok" if status_code < 400 else f"http_{status_code}",
+                    elapsed_ms=elapsed_ms,
+                )
+        return Response(content=resp_body, status_code=status_code, headers=resp_headers)
+
+    # =========================================================================
+    # iOS Web Push PWA (/hub-push) & Unified Hub Notifications API
+    # =========================================================================
+
+    def _find_hub_icon_bytes() -> bytes:
+        candidates = [
+            Path("/Users/hoangquoc/Development/hoangquoc_hub_app/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-60x60@3x.png"),
+            Path("/Users/hoangquoc/Development/hoangquoc_hub_app/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png"),
+            Path.home() / "Development" / "hoangquoc_hub_app" / "ios" / "Runner" / "Assets.xcassets" / "AppIcon.appiconset" / "Icon-App-60x60@3x.png",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                with suppress(OSError):
+                    return cand.read_bytes()
+        # 1x1 transparent PNG fallback
+        return (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+    @app.get("/hub-push", response_class=HTMLResponse)
+    @app.get("/hub-push/", response_class=HTMLResponse)
+    async def hub_push_pwa(token: str = Query(default="")) -> HTMLResponse:
+        html = build_pwa_html(
+            default_token=token.strip(),
+            vapid_public_key=rt.push_notifier.vapid_public_key,
+        )
+        return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/hub-push/manifest.webmanifest")
+    async def hub_push_manifest() -> JSONResponse:
+        return JSONResponse(
+            content={
+                "name": "Hoàng Quốc Hub",
+                "short_name": "HQ Hub",
+                "description": "Thông báo tức thì cho Hoàng Quốc Hub & AI Agent",
+                "start_url": "/hub-push",
+                "scope": "/hub-push",
+                "display": "standalone",
+                "background_color": "#F6F6F5",
+                "theme_color": "#141414",
+                "icons": [
+                    {"src": "/hub-push/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+                    {"src": "/hub-push/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+                ],
+            },
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/hub-push/sw.js")
+    async def hub_push_sw() -> Response:
+        return Response(
+            content=PWA_SERVICE_WORKER_JS,
+            media_type="application/javascript",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Service-Worker-Allowed": "/hub-push",
+            },
+        )
+
+    @app.get("/hub-push/icon-192.png")
+    @app.get("/hub-push/icon-512.png")
+    async def hub_push_icon() -> Response:
+        return Response(
+            content=_find_hub_icon_bytes(),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/hub-push/api/vapid-public-key", dependencies=[Depends(require_auth)])
+    async def hub_push_vapid_key() -> dict[str, Any]:
+        return {
+            "ok": rt.push_notifier.webpush_ready,
+            "public_key": rt.push_notifier.vapid_public_key,
+        }
+
+    @app.get("/hub-push/api/status", dependencies=[Depends(require_auth)])
+    @app.get("/v1/notifications/status", dependencies=[Depends(require_auth)])
+    async def hub_push_status() -> dict[str, Any]:
+        return rt.push_notifier.get_status()
+
+    @app.post("/hub-push/api/subscribe", dependencies=[Depends(require_auth)])
+    async def hub_push_subscribe(payload: dict[str, Any]) -> dict[str, Any]:
+        sub = payload.get("subscription") if isinstance(payload.get("subscription"), dict) else payload
+        label = str(payload.get("label") or "iPhone")
+        modules_raw = payload.get("modules")
+        modules = [str(m) for m in modules_raw] if isinstance(modules_raw, list) else None
+        try:
+            return await rt.push_notifier.upsert_subscription(sub, label=label, modules=modules)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/hub-push/api/unsubscribe", dependencies=[Depends(require_auth)])
+    async def hub_push_unsubscribe(payload: dict[str, Any]) -> dict[str, Any]:
+        endpoint = str(payload.get("endpoint") or "")
+        return await rt.push_notifier.remove_subscription(endpoint)
+
+    @app.put("/hub-push/api/modules", dependencies=[Depends(require_auth)])
+    async def hub_push_modules(payload: dict[str, Any]) -> dict[str, Any]:
+        endpoint = str(payload.get("endpoint") or "")
+        modules_raw = payload.get("modules")
+        modules = [str(m) for m in modules_raw] if isinstance(modules_raw, list) else []
+        return await rt.push_notifier.update_subscription_modules(endpoint, modules)
+
+    @app.post("/hub-push/api/test", dependencies=[Depends(require_auth)])
+    @app.post("/v1/notifications/test", dependencies=[Depends(require_auth)])
+    async def hub_push_test(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body_data = payload or {}
+        return await rt.push_notifier.notify(
+            module=str(body_data.get("module") or "agent"),
+            title=str(body_data.get("title") or "Hoàng Quốc Hub"),
+            body=str(body_data.get("body") or "Thông báo tức thì đang hoạt động! Chạm để mở Hoàng Quốc Hub."),
+            deep_link=str(body_data.get("deep_link") or "hqhub://open?module=agent"),
+            urgency="high",
+            skip_dedup=True,
+        )
+
+    @app.get("/v1/notifications/recent", dependencies=[Depends(require_auth)])
+    async def notifications_recent(limit: int = Query(default=50, ge=1, le=120)) -> dict[str, Any]:
+        return {"notifications": rt.push_notifier.list_recent(limit=limit)}
+
+    @app.post("/v1/notifications/send", dependencies=[Depends(require_auth)])
+    async def notifications_send(payload: dict[str, Any]) -> dict[str, Any]:
+        title = str(payload.get("title") or "").strip()
+        body = str(payload.get("body") or "").strip()
+        if not title and not body:
+            raise HTTPException(status_code=400, detail="title or body is required")
+        return await rt.push_notifier.notify(
+            module=str(payload.get("module") or "hub"),
+            title=title or "Hoàng Quốc Hub",
+            body=body,
+            event_key=str(payload.get("event_key") or ""),
+            deep_link=str(payload.get("deep_link") or ""),
+            urgency=str(payload.get("urgency") or "normal"),
+            tag=str(payload.get("tag") or ""),
+            extra=payload.get("extra") if isinstance(payload.get("extra"), dict) else None,
+            skip_dedup=bool(payload.get("skip_dedup", False)),
+        )
+
+    @app.get("/v1/tts/voices", dependencies=[Depends(require_auth)])
+    async def tts_list_voices() -> dict[str, Any]:
+        return {
+            "default_voice": rt.tts_service.default_voice,
+            "voices": rt.tts_service.list_voices(),
+        }
+
+    @app.post("/v1/tts", dependencies=[Depends(require_auth)])
+    async def tts_synthesize(request: Request) -> Response:
+        raw_body = await request.body()
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except AcpSessionBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON object body is required")
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="text is required")
+        voice = payload.get("voice")
+        voice_id = str(voice).strip() if voice is not None else None
+        locale = str(payload.get("locale") or "vi-VN").strip() or "vi-VN"
+        raw_temp = payload.get("temperature")
+        try:
+            temperature = float(raw_temp) if raw_temp is not None else 0.82
+        except (TypeError, ValueError):
+            temperature = 0.82
+        try:
+            result = await rt.tts_service.synthesize(
+                text,
+                voice_id=voice_id,
+                locale=locale,
+                temperature=temperature,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except AcpSessionBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"TTS synthesis failed: {exc}") from exc
+
+        return Response(
+            content=result.audio_bytes,
+            media_type=result.media_type,
+            headers={
+                "X-TTS-Provider": result.provider,
+                "X-TTS-Voice": quote(result.voice_id, safe=":-_"),
+                "X-TTS-Elapsed-Ms": str(result.elapsed_ms),
+                "Content-Encoding": "identity",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/v1/stt/status", dependencies=[Depends(require_auth)])
+    async def stt_status() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "available": rt.stt_service.is_available(),
+            "model": rt.stt_service.model_name,
+        }
+
+    @app.post("/v1/stt", dependencies=[Depends(require_auth)])
+    async def stt_transcribe(
+        request: Request,
+        locale: str = Query(default="vi-VN"),
+    ) -> dict[str, Any]:
+        content_type = (request.headers.get("content-type") or "").lower()
+        audio_bytes = b""
+        filename = "audio.wav"
+        effective_locale = locale
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            upload = form.get("file")
+            if upload is None or not hasattr(upload, "read"):
+                raise HTTPException(status_code=400, detail="file field is required")
+            audio_bytes = await upload.read()
+            filename = str(getattr(upload, "filename", "") or "audio.wav")
+            form_locale = form.get("locale")
+            if isinstance(form_locale, str) and form_locale.strip():
+                effective_locale = form_locale.strip()
+        else:
+            audio_bytes = await request.body()
+            if "mpeg" in content_type or "mp3" in content_type:
+                filename = "audio.mp3"
+            elif "m4a" in content_type or "mp4" in content_type:
+                filename = "audio.m4a"
+
+        try:
+            result = await rt.stt_service.transcribe(
+                audio_bytes,
+                locale=effective_locale,
+                filename=filename,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"STT transcription failed: {exc}") from exc
+
+        return {
+            "ok": True,
+            "text": result.text,
+            "locale": result.locale,
+            "language": result.language,
+            "provider": result.provider,
+            "elapsed_ms": result.elapsed_ms,
+        }
+
+    # --- Cross-Machine Fleet Policies, Clusters & Smart Routing APIs ---
+
+    @app.get("/v1/fleet/overview")
+    async def fleet_overview(principal: AuthPrincipal = Depends(require_auth)) -> dict[str, Any]:
+        spokes = _list_machines_for_principal(principal)
+        policies = rt.fleet_store.list_policies()
+        machines: list[dict[str, Any]] = []
+        if principal.is_admin:
+            machines.append(_hub_machine_entry())
+        for m in spokes:
+            mid = str(m.get("machine_id") or "")
+            pol = policies.get(mid) or rt.fleet_store.get_policy(mid)
+            entry = dict(m)
+            entry["is_hub"] = False
+            entry["peer_machine_ids"] = list(pol["peer_machine_ids"])
+            entry["preferred_targets"] = dict(pol["preferred_targets"])
+            entry["notes"] = pol["notes"]
+            machines.append(entry)
+
+        clusters = rt.fleet_store.list_clusters(
+            owner_user_id=None if principal.is_admin else principal.user_id,
+            include_all=principal.is_admin,
+        )
+        allowed_mids = None if principal.is_admin else {str(m["machine_id"]) for m in machines}
+        logs = rt.fleet_store.list_dispatch_logs(limit=40, allowed_machine_ids=allowed_mids)
+        return {
+            "ok": True,
+            "machines": machines,
+            "clusters": clusters,
+            "logs": logs,
+        }
+
+    @app.put("/v1/fleet/machines/{machine_id}/policy")
+    async def fleet_update_machine_policy(
+        machine_id: str,
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        mid = machine_id.strip()
+        if not mid:
+            raise HTTPException(status_code=400, detail="machine_id is required")
+        if mid == "hub":
+            if not principal.is_admin:
+                raise HTTPException(status_code=403, detail="Chỉ admin mới được chỉnh cấu hình máy Hub chính.")
+        elif not principal.is_admin:
+            conn = rt.relay_hub.get(mid)
+            live_owner = conn.owner_user_id if conn is not None else None
+            if not rt.auth_store.can_access_machine(principal, mid, live_owner_user_id=live_owner):
+                raise HTTPException(status_code=403, detail="Bạn không có quyền cấu hình máy này.")
+        try:
+            updated = rt.fleet_store.upsert_policy(
+                mid,
+                collab_mode=payload.get("collab_mode"),
+                allow_incoming=payload.get("allow_incoming"),
+                allow_outgoing=payload.get("allow_outgoing"),
+                peer_machine_ids=payload.get("peer_machine_ids"),
+                preferred_targets=payload.get("preferred_targets"),
+                notes=payload.get("notes"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rt.notify_fleet_changed()
+        return {"ok": True, "policy": updated}
+
+    @app.post("/v1/fleet/clusters")
+    async def fleet_create_cluster(
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        members = payload.get("member_machine_ids") if isinstance(payload.get("member_machine_ids"), list) else []
+        if not principal.is_admin:
+            owned_ids = {str(m["machine_id"]) for m in _list_machines_for_principal(principal)}
+            for mid in members:
+                if str(mid).strip() not in owned_ids:
+                    raise HTTPException(status_code=403, detail=f"Bạn không có quyền thêm máy '{mid}' vào cụm.")
+        try:
+            cluster = rt.fleet_store.create_cluster(
+                name=str(payload.get("name") or ""),
+                description=str(payload.get("description") or ""),
+                owner_user_id="__master__" if principal.is_admin else principal.user_id,
+                member_machine_ids=[str(m) for m in members],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rt.notify_fleet_changed()
+        return {"ok": True, "cluster": cluster}
+
+    @app.put("/v1/fleet/clusters/{cluster_id}")
+    async def fleet_update_cluster(
+        cluster_id: str,
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        existing = rt.fleet_store.get_cluster(cluster_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy cụm máy.")
+        if not principal.is_admin and existing.get("owner_user_id") != principal.user_id:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền chỉnh sửa cụm máy này.")
+        members = payload.get("member_machine_ids")
+        if members is not None and not principal.is_admin:
+            owned_ids = {str(m["machine_id"]) for m in _list_machines_for_principal(principal)}
+            for mid in members:
+                if str(mid).strip() not in owned_ids:
+                    raise HTTPException(status_code=403, detail=f"Bạn không có quyền thêm máy '{mid}' vào cụm.")
+        try:
+            updated = rt.fleet_store.update_cluster(
+                cluster_id,
+                name=payload.get("name"),
+                description=payload.get("description"),
+                member_machine_ids=[str(m) for m in members] if isinstance(members, list) else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rt.notify_fleet_changed()
+        return {"ok": True, "cluster": updated}
+
+    @app.delete("/v1/fleet/clusters/{cluster_id}")
+    async def fleet_delete_cluster(
+        cluster_id: str,
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        existing = rt.fleet_store.get_cluster(cluster_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy cụm máy.")
+        if not principal.is_admin and existing.get("owner_user_id") != principal.user_id:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền xóa cụm máy này.")
+        deleted = rt.fleet_store.delete_cluster(cluster_id)
+        rt.notify_fleet_changed()
+        return {"ok": True, "deleted": deleted}
+
+    @app.post("/v1/fleet/resolve-target")
+    async def fleet_resolve_target(
+        payload: dict[str, Any],
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        principal, dev = _resolve_caller_for_fleet(authorization, token)
+        if principal is not None:
+            source_id = str(payload.get("source_machine_id") or "hub").strip() or "hub"
+            source_owner = "__master__" if principal.is_admin else principal.user_id
+            is_admin_caller = principal.is_admin
+            spokes = _list_machines_for_principal(principal)
+        else:
+            assert dev is not None
+            source_id = str(dev["machine_id"])
+            source_owner = str(dev.get("owner_user_id") or "__master__")
+            owner_user = rt.auth_store.get_user(source_owner) if source_owner != "__master__" else None
+            is_admin_caller = source_owner == "__master__" or bool(owner_user and owner_user.get("role") == "admin")
+            enrolled = (
+                rt.auth_store.list_devices()
+                if is_admin_caller
+                else rt.auth_store.list_devices(owner_user_id=source_owner)
+            )
+            spokes = rt._enrich_machines_with_fleet(
+                rt.relay_hub.list_machines(
+                    owner_user_id=None if is_admin_caller else source_owner,
+                    enrolled_devices=enrolled,
+                )
+            )
+
+        candidates = list(spokes)
+        if is_admin_caller:
+            candidates.insert(0, _hub_machine_entry())
+
+        target_os = str(payload.get("target_os") or "")
+        return rt.fleet_store.resolve_target(
+            source_id,
+            candidates=candidates,
+            target_os=target_os,
+            source_owner=source_owner,
+            is_admin=is_admin_caller,
+        )
+
+    @app.get("/v1/fleet/logs")
+    async def fleet_dispatch_logs(
+        limit: int = Query(default=40, ge=1, le=200),
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        allowed_mids = (
+            None
+            if principal.is_admin
+            else {str(m["machine_id"]) for m in _list_machines_for_principal(principal)}
+        )
+        return {
+            "ok": True,
+            "logs": rt.fleet_store.list_dispatch_logs(limit=limit, allowed_machine_ids=allowed_mids),
+        }
+
+    # --- Multi-Machine Group War Room APIs ---
+
+    def _visible_fleet_machines(principal: AuthPrincipal) -> list[dict[str, Any]]:
+        spokes = _list_machines_for_principal(principal)
+        out: list[dict[str, Any]] = []
+        if principal.is_admin:
+            out.append(_hub_machine_entry())
+        for m in spokes:
+            entry = dict(m)
+            entry["is_hub"] = False
+            out.append(entry)
+        return out
+
+    @app.get("/v1/groups")
+    async def list_group_rooms(principal: AuthPrincipal = Depends(require_auth)) -> dict[str, Any]:
+        rooms = rt.fleet_store.list_group_rooms(
+            owner_user_id=None if principal.is_admin else principal.user_id,
+            include_all=principal.is_admin,
+        )
+        return {"ok": True, "rooms": rooms}
+
+    @app.post("/v1/groups")
+    async def create_group_room(
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        members = payload.get("member_machine_ids") if isinstance(payload.get("member_machine_ids"), list) else []
+        cluster_id = str(payload.get("cluster_id") or "").strip()
+        if cluster_id and not members:
+            cls = rt.fleet_store.get_cluster(cluster_id)
+            if cls is not None:
+                members = list(cls.get("member_machine_ids") or [])
+        if not principal.is_admin:
+            owned_ids = {str(m["machine_id"]) for m in _list_machines_for_principal(principal)}
+            for mid in members:
+                if str(mid).strip() not in owned_ids:
+                    raise HTTPException(status_code=403, detail=f"Bạn không có quyền thêm máy '{mid}' vào Group.")
+        try:
+            room = rt.fleet_store.create_group_room(
+                name=str(payload.get("name") or ""),
+                owner_user_id="__master__" if principal.is_admin else principal.user_id,
+                member_machine_ids=[str(m) for m in members],
+                lead_machine_id=str(payload.get("lead_machine_id") or ""),
+                cluster_id=cluster_id,
+                dispatch_mode=str(payload.get("dispatch_mode") or "lead_auto"),
+                engine=str(payload.get("engine") or "antigravity"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rt.broadcast_global("group.updated", {"room_id": room["room_id"], "reason": "created"})
+        return {"ok": True, "room": room}
+
+    @app.get("/v1/groups/{room_id}")
+    async def get_group_room_detail(
+        room_id: str,
+        after_seq: int = Query(default=0, ge=0),
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        room = rt.fleet_store.get_group_room(room_id)
+        if room is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phòng nhóm.")
+        if not principal.is_admin and room.get("owner_user_id") != principal.user_id:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập phòng nhóm này.")
+        messages = rt.fleet_store.list_group_messages(room_id, after_seq=after_seq, limit=150)
+        tasks = rt.fleet_store.list_group_tasks(room_id, limit=24)
+        all_machines = _visible_fleet_machines(principal)
+        machine_map = {str(m["machine_id"]): m for m in all_machines}
+        members = [machine_map[mid] for mid in room["member_machine_ids"] if mid in machine_map]
+        return {
+            "ok": True,
+            "room": room,
+            "members": members,
+            "messages": messages,
+            "tasks": tasks,
+        }
+
+    @app.put("/v1/groups/{room_id}")
+    async def update_group_room(
+        room_id: str,
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        existing = rt.fleet_store.get_group_room(room_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phòng nhóm.")
+        if not principal.is_admin and existing.get("owner_user_id") != principal.user_id:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền chỉnh sửa phòng nhóm này.")
+        members = payload.get("member_machine_ids")
+        if members is not None and not principal.is_admin:
+            owned_ids = {str(m["machine_id"]) for m in _list_machines_for_principal(principal)}
+            for mid in members:
+                if str(mid).strip() not in owned_ids:
+                    raise HTTPException(status_code=403, detail=f"Bạn không có quyền thêm máy '{mid}' vào Group.")
+        try:
+            updated = rt.fleet_store.update_group_room(
+                room_id,
+                name=payload.get("name"),
+                member_machine_ids=[str(m) for m in members] if isinstance(members, list) else None,
+                lead_machine_id=payload.get("lead_machine_id"),
+                dispatch_mode=payload.get("dispatch_mode"),
+                engine=payload.get("engine"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rt.broadcast_global("group.updated", {"room_id": room_id, "reason": "updated"})
+        return {"ok": True, "room": updated}
+
+    @app.delete("/v1/groups/{room_id}")
+    async def delete_group_room(
+        room_id: str,
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        existing = rt.fleet_store.get_group_room(room_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phòng nhóm.")
+        if not principal.is_admin and existing.get("owner_user_id") != principal.user_id:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền xóa phòng nhóm này.")
+        await rt.group_orchestrator.stop_room(room_id)
+        deleted = rt.fleet_store.delete_group_room(room_id)
+        rt.broadcast_global("group.updated", {"room_id": room_id, "reason": "deleted"})
+        return {"ok": True, "deleted": deleted}
+
+    @app.post("/v1/groups/{room_id}/messages")
+    async def post_group_message(
+        room_id: str,
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        existing = rt.fleet_store.get_group_room(room_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phòng nhóm.")
+        if not principal.is_admin and existing.get("owner_user_id") != principal.user_id:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền gửi lệnh vào phòng nhóm này.")
+        all_machines = _visible_fleet_machines(principal)
+        try:
+            msg = await rt.group_orchestrator.start_message(
+                room_id,
+                text=str(payload.get("text") or ""),
+                sender_name=principal.display_name or principal.username or "Bạn",
+                all_machines=all_machines,
+                is_admin=principal.is_admin,
+                caller_owner_id="__master__" if principal.is_admin else principal.user_id,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "message": msg}
+
+    @app.post("/v1/groups/{room_id}/stop")
+    async def stop_group_room(
+        room_id: str,
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        existing = rt.fleet_store.get_group_room(room_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phòng nhóm.")
+        if not principal.is_admin and existing.get("owner_user_id") != principal.user_id:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền dừng phòng nhóm này.")
+        stopped = await rt.group_orchestrator.stop_room(room_id)
+        return {"ok": True, "stopped": stopped}
+
+    # --- Authenticated Auto-Update Broker (Gateway + Desktop macOS/Windows + iOS OTA) ---
+
+    def require_update_access(
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> None:
+        principal, device = _resolve_caller_for_fleet(authorization=authorization, token=token)
+        if principal is None and device is None:
+            raise HTTPException(status_code=401, detail="Cần xác thực để kiểm tra hoặc tải bản cập nhật.")
+
+    @app.get("/v1/updates/latest", dependencies=[Depends(require_update_access)])
+    async def updates_latest(force: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            manifest = await rt.update_broker.fetch_latest_manifest(force=force)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Không kiểm tra được bản cập nhật: {exc}") from exc
+        manifest["hub_gateway_version"] = __version__
+        return manifest
+
+    @app.get("/v1/updates/download/{target}", dependencies=[Depends(require_update_access)])
+    async def updates_download(target: str) -> StreamingResponse:
+        try:
+            headers, stream = await rt.update_broker.open_download_stream(target)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Lỗi tải gói cập nhật '{target}': {exc}") from exc
+        media_type = headers.pop("content-type", "application/octet-stream")
+        return StreamingResponse(stream, media_type=media_type, headers=headers)
+
+    # --- Admin/Cluster-authorized Cross-Machine Remote Build & Chunked File Transfer APIs ---
+
+    @app.get("/v1/remote/capabilities", dependencies=[Depends(require_remote_worker_access)])
+    async def remote_capabilities() -> dict[str, Any]:
+        # Run PATH probing off the event loop so slow Windows network drives never block Relay pings
+        return await asyncio.to_thread(rt.remote_worker.probe_capabilities)
+
+    @app.post("/v1/remote/exec")
+    async def remote_exec(
+        payload: dict[str, Any],
+        source_machine_id: str = Depends(require_remote_worker_access),
+    ) -> dict[str, Any]:
+        command = str(payload.get("command") or "").strip()
+        cwd = str(payload.get("cwd") or "")
+        shell = str(payload.get("shell") or "auto")
+        raw_timeout = payload.get("timeout_seconds", 900)
+        raw_wait = payload.get("wait_seconds", 2.0)
+        env_extra = payload.get("env") if isinstance(payload.get("env"), dict) else None
+        try:
+            res = await rt.remote_worker.start_exec(
+                command,
+                cwd=cwd,
+                shell=shell,
+                timeout_seconds=int(raw_timeout),
+                wait_seconds=float(raw_wait),
+                env_extra=env_extra,
+            )
+            if source_machine_id and source_machine_id != "hub":
+                rt.fleet_store.record_dispatch_log(
+                    source_machine_id=source_machine_id,
+                    target_machine_id="hub",
+                    action="exec",
+                    summary=command[:180],
+                    status=str(res.get("status") or "ok"),
+                    elapsed_ms=int(res.get("elapsed_ms") or 0),
+                )
+            return res
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.get("/v1/remote/exec/{job_id}", dependencies=[Depends(require_remote_worker_access)])
+    async def remote_exec_status(
+        job_id: str,
+        offset: int = Query(default=0, ge=0),
+        max_bytes: int = Query(default=262144, ge=1024, le=1048576),
+    ) -> dict[str, Any]:
+        try:
+            return rt.remote_worker.get_job(job_id, offset=offset, max_bytes=max_bytes)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/v1/remote/exec/{job_id}/stop", dependencies=[Depends(require_remote_worker_access)])
+    async def remote_exec_stop(job_id: str) -> dict[str, Any]:
+        try:
+            return await rt.remote_worker.stop_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/v1/remote/files/upload", dependencies=[Depends(require_remote_worker_access)])
+    async def remote_file_upload(
+        request: Request,
+        path: str = Query(...),
+        offset: int = Query(default=0, ge=0),
+        finish: bool = Query(default=False),
+        extract_zip: bool = Query(default=False),
+        extract_to: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        body = await request.body()
+        try:
+            return rt.remote_worker.upload_chunk(
+                path,
+                body,
+                offset=offset,
+                finish=finish,
+                extract_zip=extract_zip,
+                extract_to=extract_to,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, zipfile.BadZipFile) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/remote/files/download", dependencies=[Depends(require_remote_worker_access)])
+    async def remote_file_download(
+        path: str = Query(...),
+        offset: int = Query(default=0, ge=0),
+        chunk_size: int = Query(default=4194304, ge=65536, le=6291456),
+    ) -> Response:
+        try:
+            data, meta = rt.remote_worker.download_chunk(
+                path,
+                offset=offset,
+                chunk_size=chunk_size,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        headers = {
+            "X-File-Total-Size": str(meta["total_size"]),
+            "X-File-Offset": str(meta["offset"]),
+            "X-File-Next-Offset": str(meta["next_offset"]),
+            "X-File-EOF": "true" if meta["eof"] else "false",
+            "X-File-Name": quote(str(meta["filename"]), safe=".-_"),
+            "Cache-Control": "no-store",
+        }
+        if meta.get("sha256"):
+            headers["X-File-SHA256"] = str(meta["sha256"])
+        return Response(content=data, media_type="application/octet-stream", headers=headers)
+
+    # --- Headless 3-Agent Supervisor APIs (Antigravity ACP, Hermes Daemon, DeepSeek Harness ACP) ---
+
+    @app.get("/v1/supervisor/status", dependencies=[Depends(require_auth)])
+    async def supervisor_status() -> dict[str, Any]:
+        return await rt.supervisor.get_status()
+
+    @app.put("/v1/supervisor/config", dependencies=[Depends(require_auth)])
+    async def supervisor_update_config(payload: dict[str, Any]) -> dict[str, Any]:
+        auto_start = payload.get("auto_start") if isinstance(payload.get("auto_start"), dict) else None
+        overrides = payload.get("overrides") if isinstance(payload.get("overrides"), dict) else None
+        return await rt.supervisor.update_config(auto_start=auto_start, overrides=overrides)
+
+    @app.post("/v1/supervisor/{engine}/{action}", dependencies=[Depends(require_auth)])
+    async def supervisor_engine_action(engine: str, action: str) -> dict[str, Any]:
+        act = action.strip().lower()
+        try:
+            if act == "start":
+                res = await rt.supervisor.start_engine(engine, manual=True)
+            elif act == "stop":
+                res = await rt.supervisor.stop_engine(engine)
+            elif act == "restart":
+                res = await rt.supervisor.restart_engine(engine)
+            else:
+                raise HTTPException(status_code=400, detail="action phải là start, stop hoặc restart")
+            return {"ok": True, "engine": res}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/supervisor/logs", dependencies=[Depends(require_auth)])
+    async def supervisor_logs(
+        source: str = Query(default="gateway"),
+        tail: int = Query(default=120, ge=10, le=500),
+    ) -> dict[str, Any]:
+        try:
+            return rt.supervisor.read_logs(source=source, tail=tail)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/notifications/sources", dependencies=[Depends(require_auth)])
+    async def notifications_upsert_source(payload: dict[str, Any]) -> dict[str, Any]:
+        source = str(payload.get("source") or "").strip().lower()
+        if source not in ("it", "ndms", "knowledge", "trade"):
+            raise HTTPException(status_code=400, detail="source must be one of it, ndms, knowledge, trade")
+        cfg = {
+            "base_url": payload.get("base_url"),
+            "token": payload.get("token"),
+            "api_key": payload.get("api_key"),
+        }
+        return await rt.push_notifier.upsert_source_config(source, cfg)
+
+    return app
+
+
+app = create_app()

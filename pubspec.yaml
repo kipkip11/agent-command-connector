@@ -1,0 +1,29 @@
+name: agent_command_connector
+description: "Agent Command Connector — Cross-platform GUI & Headless 3-Agent Supervisor (macOS, Windows, Ubuntu)."
+publish_to: 'none'
+version: 2.5.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  http: ^1.2.0
+  crypto: ^3.0.6
+  url_launcher: ^6.3.1
+  shared_preferences: ^2.3.5
+  tray_manager: ^0.5.0
+  window_manager: ^0.5.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/tray_icon.png
+    - assets/tray_icon.ico
