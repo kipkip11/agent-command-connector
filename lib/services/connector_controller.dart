@@ -7,7 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
-const String kConnectorAppVersion = '2.5.1';
+const String kConnectorAppVersion = '2.5.2';
 const String kDefaultHubUrl = 'https://agent.hoangquoc.click';
 
 class SupervisedEngineInfo {
@@ -162,9 +162,11 @@ class ConnectorController extends ChangeNotifier {
   ConnectorController({this.enableBackgroundPolling = true});
 
   final bool enableBackgroundPolling;
+  Future<void> Function()? onPrepareQuit;
   Timer? _pollTimer;
   Timer? _updateTimer;
   bool _disposed = false;
+  bool _checkedRuntimeUpgrade = false;
 
   // Gateway & Relay state
   bool _gatewayOnline = false;
@@ -302,6 +304,13 @@ class ConnectorController extends ChangeNotifier {
     await _loadEnv();
     await refreshStatus();
     await refreshLogs(_logSource);
+
+    // If local Gateway is older than this bundled Connector (or missing watchdog on Windows),
+    // automatically sync & restart Gateway once so spokes don't stay stuck on old versions (e.g. v2.2.1).
+    if (enableBackgroundPolling && !_checkedRuntimeUpgrade) {
+      _checkedRuntimeUpgrade = true;
+      unawaited(_autoUpgradeBundledRuntimeIfNeeded());
+    }
 
     if (enableBackgroundPolling) {
       _pollTimer?.cancel();
@@ -541,11 +550,124 @@ class ConnectorController extends ChangeNotifier {
     }
   }
 
+  String _readBundledGatewayVersion(Directory payload) {
+    try {
+      final vf = File('${payload.path}${Platform.pathSeparator}VERSION');
+      if (vf.existsSync()) {
+        final v = vf.readAsStringSync().trim();
+        if (v.isNotEmpty) return v;
+      }
+    } catch (_) {}
+    return kConnectorAppVersion;
+  }
+
+  Future<void> _autoUpgradeBundledRuntimeIfNeeded() async {
+    try {
+      final payload = _findBundledPayloadDir();
+      if (payload == null) return;
+      final bundledVer = _readBundledGatewayVersion(payload);
+      final missingWinWatchdog = Platform.isWindows &&
+          !File('${GatewayEnvStore.stateDir.path}\\gateway_watchdog.pyw')
+              .existsSync();
+      final needsUpgrade = (_gatewayOnline &&
+              _gatewayVersion.isNotEmpty &&
+              isNewerVersion(bundledVer, _gatewayVersion)) ||
+          (_gatewayOnline && missingWinWatchdog);
+      if (needsUpgrade && !_busy) {
+        await startOrRestartGatewayService(syncPayload: true);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _syncBundledGatewayRuntime(
+      Directory payload, Directory runtimeDir) async {
+    final dstGw =
+        Directory('${runtimeDir.path}${Platform.pathSeparator}gateway');
+    final dstScripts =
+        Directory('${runtimeDir.path}${Platform.pathSeparator}scripts');
+    await dstGw.create(recursive: true);
+    await dstScripts.create(recursive: true);
+
+    if (Platform.isWindows) {
+      await Process.run('robocopy', [
+        '${payload.path}\\gateway',
+        dstGw.path,
+        '/MIR',
+        '/XD',
+        '.venv',
+        '__pycache__',
+        '.pytest_cache',
+      ]);
+      await Process.run('robocopy', [
+        '${payload.path}\\scripts',
+        dstScripts.path,
+        '/MIR',
+        '/XD',
+        '__pycache__',
+      ]);
+      final wdSrc = File('${dstScripts.path}\\gateway_watchdog.pyw');
+      final wdDst =
+          File('${GatewayEnvStore.stateDir.path}\\gateway_watchdog.pyw');
+      if (wdSrc.existsSync()) {
+        await wdSrc.copy(wdDst.path);
+      }
+      final pyw =
+          File('${dstGw.path}\\.venv\\Scripts\\pythonw.exe').existsSync()
+              ? '${dstGw.path}\\.venv\\Scripts\\pythonw.exe'
+              : '${dstGw.path}\\.venv\\Scripts\\python.exe';
+      final runnerCmd =
+          File('${GatewayEnvStore.stateDir.path}\\run_gateway.cmd');
+      await runnerCmd.writeAsString(
+        '@echo off\r\nstart "" "$pyw" "${wdDst.path}"\r\n',
+        flush: true,
+      );
+      // Update Startup VBS so Windows reboot launches hidden pythonw watchdog with zero CMD popup
+      final appData = Platform.environment['APPDATA'] ?? '';
+      if (appData.isNotEmpty) {
+        final startupDir = Directory(
+            '$appData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup');
+        if (startupDir.existsSync()) {
+          final vbs = File('${startupDir.path}\\AgentCommandGateway.vbs');
+          await vbs.writeAsString(
+            'CreateObject("WScript.Shell").Run """$pyw"" ""${wdDst.path}""", 0, False\r\n',
+            flush: true,
+          );
+        }
+      }
+    } else {
+      await Process.run('rsync', [
+        '-a',
+        '--exclude',
+        '.venv',
+        '--exclude',
+        '__pycache__',
+        '--exclude',
+        '.pytest_cache',
+        '${payload.path}/gateway/',
+        '${dstGw.path}/',
+      ]);
+      await Process.run('rsync', [
+        '-a',
+        '--exclude',
+        '__pycache__',
+        '${payload.path}/scripts/',
+        '${dstScripts.path}/',
+      ]);
+    }
+    final verSrc = File('${payload.path}${Platform.pathSeparator}VERSION');
+    if (verSrc.existsSync()) {
+      await verSrc
+          .copy('${runtimeDir.path}${Platform.pathSeparator}VERSION');
+    }
+  }
+
   /// Installs/repairs the local Gateway runtime if needed and starts/restarts the hidden background daemon.
-  Future<void> startOrRestartGatewayService() async {
+  Future<void> startOrRestartGatewayService({bool syncPayload = false}) async {
     _busy = true;
     _errorBanner = null;
-    _statusBanner = 'Đang khởi chạy dịch vụ nền Agent Command Gateway…';
+    _statusBanner = syncPayload
+        ? 'Đang nâng cấp dịch vụ nền Gateway lên phiên bản mới…'
+        : 'Đang khởi chạy dịch vụ nền Agent Command Gateway…';
     notifyListeners();
 
     try {
@@ -556,6 +678,17 @@ class ConnectorController extends ChangeNotifier {
           ? File('${runtimeDir.path}\\gateway\\.venv\\Scripts\\python.exe')
               .existsSync()
           : File('${runtimeDir.path}/gateway/.venv/bin/python').existsSync();
+      final bundledVer =
+          payload != null ? _readBundledGatewayVersion(payload) : '';
+      final shouldSync = payload != null &&
+          venvExists &&
+          (syncPayload ||
+              (_gatewayVersion.isNotEmpty &&
+                  bundledVer.isNotEmpty &&
+                  isNewerVersion(bundledVer, _gatewayVersion)) ||
+              (Platform.isWindows &&
+                  !File('${GatewayEnvStore.stateDir.path}\\gateway_watchdog.pyw')
+                      .existsSync()));
 
       if (Platform.isMacOS) {
         final uidRes = await Process.run('id', ['-u']);
@@ -578,6 +711,9 @@ class ConnectorController extends ChangeNotifier {
             }
           }
         } else if (plist.existsSync()) {
+          if (shouldSync) {
+            await _syncBundledGatewayRuntime(payload, runtimeDir);
+          }
           await Process.run(
             'launchctl',
             ['kickstart', '-k', 'gui/$uid/com.hoangquoc.agentgateway'],
@@ -603,10 +739,8 @@ class ConnectorController extends ChangeNotifier {
                 'Bypass',
                 '-WindowStyle',
                 'Hidden',
-                '-File',
-                ps.path,
-                '-OpenBrowser',
-                '\$false',
+                '-Command',
+                "& '${ps.path.replaceAll("'", "''")}' -OpenBrowser \$false",
               ],
             );
             if (res.exitCode != 0) {
@@ -615,10 +749,7 @@ class ConnectorController extends ChangeNotifier {
             }
           }
         } else {
-          // Restart existing silent scheduled task or pythonw watchdog cleanly
-          final pyw = File(
-              '${runtimeDir.path}\\gateway\\.venv\\Scripts\\pythonw.exe');
-          final wd = File('${GatewayEnvStore.stateDir.path}\\gateway_watchdog.pyw');
+          // Stop existing gateway / watchdog processes first so files can be updated cleanly
           await Process.run('powershell.exe', [
             '-NoProfile',
             '-WindowStyle',
@@ -626,7 +757,15 @@ class ConnectorController extends ChangeNotifier {
             '-Command',
             "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" -ErrorAction SilentlyContinue | Where-Object { \$_.CommandLine -match 'agent_gateway\\.app:app' -or \$_.CommandLine -match 'gateway_watchdog\\.pyw' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }",
           ]);
-          await Future<void>.delayed(const Duration(milliseconds: 600));
+          await Future<void>.delayed(const Duration(milliseconds: 700));
+          if (shouldSync) {
+            _statusBanner = 'Đang đồng bộ Gateway v$bundledVer & Watchdog chạy ẩn…';
+            notifyListeners();
+            await _syncBundledGatewayRuntime(payload, runtimeDir);
+          }
+          final pyw = File(
+              '${runtimeDir.path}\\gateway\\.venv\\Scripts\\pythonw.exe');
+          final wd = File('${GatewayEnvStore.stateDir.path}\\gateway_watchdog.pyw');
           if (pyw.existsSync() && wd.existsSync()) {
             await Process.start(
               pyw.path,
@@ -655,6 +794,9 @@ class ConnectorController extends ChangeNotifier {
             }
           }
         } else {
+          if (shouldSync) {
+            await _syncBundledGatewayRuntime(payload, runtimeDir);
+          }
           await Process.run('systemctl',
               ['--user', 'restart', 'agent-command-gateway.service']);
         }
@@ -962,9 +1104,43 @@ class ConnectorController extends ChangeNotifier {
       notifyListeners();
 
       if (Platform.isWindows) {
+        final vbsFile = File('${tempDir.path}\\apply_connector_update.vbs');
+        final logPath = '${Directory.systemTemp.path}\\hq_node_link_update.log';
+        final exePath = pkgFile.path.replaceAll('"', '""');
+        final tmpPath = tempDir.path.replaceAll('"', '""');
+        final escLog = logPath.replaceAll('"', '""');
+        final vbs = '''
+Option Explicit
+Dim sh, fso, rc, cmd
+Set sh = CreateObject("WScript.Shell")
+Set fso = CreateObject("Scripting.FileSystemObject")
+
+' Wait briefly for tray app to exit, then force-close any lingering tray instance
+WScript.Sleep 1200
+On Error Resume Next
+sh.Run "taskkill /F /IM agent_command_connector.exe", 0, True
+WScript.Sleep 400
+
+' Run Inno Setup with compact progress bar (/SILENT), zero prompts, auto-relaunch on finish
+cmd = Chr(34) & "$exePath" & Chr(34) & " /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /LOG=" & Chr(34) & "$escLog" & Chr(34)
+rc = sh.Run(cmd, 1, True)
+
+If Err.Number <> 0 Or rc <> 0 Then
+  Err.Clear
+  sh.Run Chr(34) & "$exePath" & Chr(34), 1, True
+End If
+
+WScript.Sleep 500
+If fso.FolderExists("$tmpPath") Then
+  fso.DeleteFolder "$tmpPath", True
+End If
+''';
+        await vbsFile.writeAsString(vbs);
+        final sysRoot = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+        final wscriptExe = '$sysRoot\\System32\\wscript.exe';
         await Process.start(
-          pkgFile.path,
-          ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS'],
+          File(wscriptExe).existsSync() ? wscriptExe : 'wscript.exe',
+          ['//B', '//Nologo', vbsFile.path],
           mode: ProcessStartMode.detached,
         );
       } else if (Platform.isMacOS) {
@@ -979,7 +1155,9 @@ class ConnectorController extends ChangeNotifier {
         );
       }
 
-      await Future<void>.delayed(const Duration(milliseconds: 500));
+      // Release tray icon & disable preventClose BEFORE exit so RestartManager never hangs
+      await onPrepareQuit?.call();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
       exit(0);
     } catch (e) {
       await sink?.close();

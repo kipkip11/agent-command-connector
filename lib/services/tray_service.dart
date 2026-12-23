@@ -34,6 +34,7 @@ class ConnectorTrayService with TrayListener, WindowListener {
       });
       await windowManager.setPreventClose(true);
       windowManager.addListener(this);
+      _controller.onPrepareQuit = _prepareForUpdateQuit;
     } catch (_) {
       // Ignore in headless test environments
     }
@@ -126,11 +127,16 @@ class ConnectorTrayService with TrayListener, WindowListener {
     }
   }
 
-  Future<void> _quitApp() async {
+  Future<void> _prepareForUpdateQuit() async {
+    _isQuitting = true;
     try {
       await windowManager.setPreventClose(false);
       await trayManager.destroy();
     } catch (_) {}
+  }
+
+  Future<void> _quitApp() async {
+    await _prepareForUpdateQuit();
     exit(0);
   }
 

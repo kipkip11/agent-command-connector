@@ -43,6 +43,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PayloadDir}\*"; DestDir: "{app}\runtime_payload"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+Type: files; Name: "{autodesktop}\Agent Command Connector.lnk"
+Type: files; Name: "{userdesktop}\Agent Command Connector.lnk"
+Type: filesandordirs; Name: "{userprograms}\Agent Command Connector"
+Type: filesandordirs; Name: "{commonprograms}\Agent Command Connector"
+
 [Icons]
 Name: "{group}\HQ Node Link"; Filename: "{app}\agent_command_connector.exe"
 Name: "{group}\Uninstall HQ Node Link"; Filename: "{uninstallexe}"
@@ -51,3 +57,22 @@ Name: "{autodesktop}\HQ Node Link"; Filename: "{app}\agent_command_connector.exe
 [Run]
 Filename: "{app}\agent_command_connector.exe"; Description: "Mo HQ Node Link (ket noi tai khoan & bat 3 Agent chay ngam)"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\agent_command_connector.exe"; Flags: nowait skipifnotsilent
+
+[Code]
+function InitializeSetup(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := True;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM agent_command_connector.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM agent_command_connector.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+end;
