@@ -725,23 +725,374 @@ class HqAgentAdapter(AcpAdapterBase):
         enabled_provs = [p for p in providers if p.get("enabled", True)]
         models = self._extract_models_from_config(cfg)
         mcp_enabled = [m for m in (cfg.get("mcp_servers") or []) if isinstance(m, dict) and m.get("enabled", True)]
+        ext = await asyncio.to_thread(self.get_extensions_summary)
         return EngineQuotaSummary(
             engine="hq",
             available=self.is_configured,
-            account_tier="Rust Native · Custom API",
+            account_tier="Rust v2.0 · Custom API, Skills & Plugins",
             groups=[
                 QuotaGroup(
-                    name="HQ Agent Runtime",
-                    description="Rust ACP v1 · Multi-Provider Custom API & MCP",
+                    name="HQ Agent v2.0 Runtime",
+                    description="Rust ACP v1 · Desktop, Self-Learning, Plugins & MCP",
                     buckets=[
                         QuotaBucket(
                             id="providers",
-                            name="Providers đang bật",
-                            window=f"{len(enabled_provs)}/{len(providers)}",
+                            name="Providers & Extensions",
+                            window=f"{len(enabled_provs)}/{len(providers)} API",
                             remaining_fraction=1.0 if enabled_provs else 0.0,
-                            description=f"{len(models)} model · {len(mcp_enabled)} MCP server",
+                            description=(
+                                f"{len(models)} model · {ext['skills_total']} skills · "
+                                f"{len(ext['plugins'])} plugins · {len(mcp_enabled)} MCP · {len(ext['schedules'])} lịch"
+                            ),
                         )
                     ],
                 )
             ],
         )
+
+    # ── HQ Agent v2.0 Extensions (Skills, SOUL.md, Memory, Plugins, Schedules) ──
+
+    @property
+    def _skills_dir(self) -> Path:
+        return self._config.state_dir / "hq_skills"
+
+    @property
+    def _plugins_dir(self) -> Path:
+        return self._config.state_dir / "hq_plugins"
+
+    @property
+    def _soul_path(self) -> Path:
+        return self._config.state_dir / "hq_soul.md"
+
+    def _discover_skills_sync(self) -> list[dict[str, Any]]:
+        home = Path.home()
+        roots: list[tuple[Path, str, bool]] = [
+            (self._skills_dir, "hq", True),
+            (home / ".agents" / "skills", "agents", False),
+            (self._config.hermes_home / "skills", "hermes", False),
+        ]
+        seen: set[str] = set()
+        items: list[dict[str, Any]] = []
+        for root, source, editable in roots:
+            if not root.is_dir():
+                continue
+            for dirpath, _, filenames in os.walk(root, followlinks=True):
+                if "SKILL.md" not in filenames:
+                    continue
+                p = Path(dirpath) / "SKILL.md"
+                slug = p.parent.name
+                key = slug.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                desc = ""
+                name = slug
+                try:
+                    raw = p.read_text(encoding="utf-8", errors="replace")[:2000]
+                    if raw.lstrip("\ufeff").startswith("---"):
+                        parts = raw.split("---", 2)
+                        if len(parts) >= 2:
+                            for ln in parts[1].splitlines():
+                                st = ln.strip()
+                                if st.startswith("name:"):
+                                    v = st.split(":", 1)[1].strip().strip('"').strip("'")
+                                    if v:
+                                        name = v
+                                elif st.startswith("description:"):
+                                    v = st.split(":", 1)[1].strip().strip('"').strip("'")
+                                    if v:
+                                        desc = v
+                except OSError:
+                    pass
+                items.append(
+                    {
+                        "slug": slug,
+                        "name": name,
+                        "description": desc[:160],
+                        "source": source,
+                        "path": str(p),
+                        "editable": editable,
+                    }
+                )
+        rank = {"hq": 0, "agents": 1, "hermes": 2}
+        items.sort(key=lambda x: (rank.get(x["source"], 9), x["name"].lower()))
+        return items
+
+    def _list_plugins_sync(self) -> list[dict[str, Any]]:
+        if not self._plugins_dir.is_dir():
+            return []
+        out: list[dict[str, Any]] = []
+        for child in sorted(self._plugins_dir.iterdir(), key=lambda p: p.name.lower()):
+            mf = child / "plugin.json"
+            if not child.is_dir() or not mf.is_file():
+                continue
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(data, dict):
+                    data.setdefault("id", child.name)
+                    data["dir"] = str(child)
+                    out.append(data)
+            except Exception:
+                continue
+        return out
+
+    def _read_db_memories_and_schedules_sync(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not self._db_path.is_file():
+            return [], []
+        memories: list[dict[str, Any]] = []
+        schedules: list[dict[str, Any]] = []
+        try:
+            conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                tables = {
+                    str(r[0])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "memory" in tables:
+                    for r in conn.execute("SELECT key, value, updated_at FROM memory ORDER BY updated_at DESC LIMIT 80").fetchall():
+                        memories.append(
+                            {
+                                "key": str(r["key"]),
+                                "value": str(r["value"]),
+                                "updated_at": str(r["updated_at"]),
+                            }
+                        )
+                if "schedules" in tables:
+                    for r in conn.execute(
+                        "SELECT id, name, prompt, cwd, interval_secs, one_shot, enabled, next_run_at, last_run_at, last_status, last_result "
+                        "FROM schedules ORDER BY next_run_at ASC LIMIT 80"
+                    ).fetchall():
+                        schedules.append(
+                            {
+                                "id": str(r["id"]),
+                                "name": str(r["name"]),
+                                "prompt": str(r["prompt"]),
+                                "cwd": str(r["cwd"]),
+                                "interval_secs": int(r["interval_secs"]),
+                                "one_shot": bool(r["one_shot"]),
+                                "enabled": bool(r["enabled"]),
+                                "next_run_at": str(r["next_run_at"]),
+                                "last_run_at": str(r["last_run_at"]),
+                                "last_status": str(r["last_status"]),
+                                "last_result": str(r["last_result"]),
+                            }
+                        )
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+        return memories, schedules
+
+    def get_extensions_summary(self) -> dict[str, Any]:
+        skills = self._discover_skills_sync()
+        plugins = self._list_plugins_sync()
+        memories, schedules = self._read_db_memories_and_schedules_sync()
+        soul_md = ""
+        if self._soul_path.is_file():
+            try:
+                soul_md = self._soul_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+        return {
+            "ok": True,
+            "skills_total": len(skills),
+            "skills_counts": {
+                "hq": sum(1 for s in skills if s["source"] == "hq"),
+                "agents": sum(1 for s in skills if s["source"] == "agents"),
+                "hermes": sum(1 for s in skills if s["source"] == "hermes"),
+            },
+            "skills": skills[:150],
+            "plugins": plugins,
+            "soul_md": soul_md,
+            "memories": memories,
+            "schedules": schedules,
+        }
+
+    def save_skill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        slug = _slug_id(str(payload.get("name") or payload.get("slug") or ""))
+        if len(slug) < 2:
+            raise ValueError("Tên skill phải có ít nhất 2 ký tự.")
+        desc = str(payload.get("description") or "").strip().replace("\n", " ")
+        content = str(payload.get("content") or "").strip()
+        if not content:
+            raise ValueError("Nội dung hướng dẫn SKILL.md không được để trống.")
+        target_dir = self._skills_dir / slug
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if content.startswith("---"):
+            final_md = content + "\n"
+        else:
+            safe_desc = desc.replace('"', '\\"')
+            final_md = f'---\nname: {slug}\ndescription: "{safe_desc}"\n---\n\n{content}\n'
+        (target_dir / "SKILL.md").write_text(final_md, encoding="utf-8")
+        return {"ok": True, "slug": slug, "extensions": self.get_extensions_summary()}
+
+    def read_skill(self, slug: str) -> dict[str, Any]:
+        needle = slug.strip().lower()
+        for item in self._discover_skills_sync():
+            if item["slug"].lower() == needle or item["name"].lower() == needle:
+                p = Path(item["path"])
+                content = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+                return {"ok": True, "skill": item, "content": content}
+        raise KeyError(f"Không tìm thấy skill '{slug}'.")
+
+    def delete_skill(self, slug: str) -> dict[str, Any]:
+        import shutil
+
+        clean = _slug_id(slug)
+        target = self._skills_dir / clean
+        if not target.is_dir():
+            raise KeyError(f"Không tìm thấy HQ skill '{clean}' để xóa.")
+        shutil.rmtree(target)
+        return {"ok": True, "deleted": clean, "extensions": self.get_extensions_summary()}
+
+    def save_soul(self, content: str) -> dict[str, Any]:
+        self._config.state_dir.mkdir(parents=True, exist_ok=True)
+        self._soul_path.write_text(content, encoding="utf-8")
+        return {"ok": True, "extensions": self.get_extensions_summary()}
+
+    def _ensure_db_tables_sync(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS memory (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                cwd TEXT NOT NULL DEFAULT '',
+                interval_secs INTEGER NOT NULL DEFAULT 3600,
+                one_shot INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at TEXT NOT NULL,
+                last_run_at TEXT NOT NULL DEFAULT '',
+                last_status TEXT NOT NULL DEFAULT '',
+                last_result TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+
+    def upsert_memory(self, key: str, value: str) -> dict[str, Any]:
+        from datetime import datetime, timezone
+
+        k = key.strip()
+        if not k:
+            raise ValueError("Memory key không được để trống.")
+        self._config.state_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+        try:
+            self._ensure_db_tables_sync(conn)
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                "INSERT INTO memory (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (k, value, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return {"ok": True, "extensions": self.get_extensions_summary()}
+
+    def delete_memory(self, key: str) -> dict[str, Any]:
+        if self._db_path.is_file():
+            conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+            try:
+                self._ensure_db_tables_sync(conn)
+                conn.execute("DELETE FROM memory WHERE key = ?", (key,))
+                conn.commit()
+            finally:
+                conn.close()
+        return {"ok": True, "extensions": self.get_extensions_summary()}
+
+    def save_plugin(self, payload: dict[str, Any]) -> dict[str, Any]:
+        pid = _slug_id(str(payload.get("id") or payload.get("name") or ""))
+        if len(pid) < 2:
+            raise ValueError("Plugin ID phải có ít nhất 2 ký tự.")
+        pdir = self._plugins_dir / pid
+        pdir.mkdir(parents=True, exist_ok=True)
+
+        script_name = str(payload.get("script_name") or "").strip()
+        script_content = payload.get("script_content")
+        if script_name and isinstance(script_content, str) and ".." not in script_name and "/" not in script_name and "\\" not in script_name:
+            sp = pdir / script_name
+            sp.write_text(script_content, encoding="utf-8")
+            try:
+                os.chmod(sp, 0o755)
+            except OSError:
+                pass
+
+        manifest = {
+            "id": pid,
+            "name": str(payload.get("name") or pid).strip()[:80],
+            "version": str(payload.get("version") or "1.0.0").strip(),
+            "description": str(payload.get("description") or "").strip()[:240],
+            "enabled": bool(payload.get("enabled", True)),
+            "tools": payload.get("tools") if isinstance(payload.get("tools"), list) else [],
+            "hooks": payload.get("hooks") if isinstance(payload.get("hooks"), dict) else {},
+        }
+        (pdir / "plugin.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return {"ok": True, "plugin": manifest, "extensions": self.get_extensions_summary()}
+
+    def delete_plugin(self, plugin_id: str) -> dict[str, Any]:
+        import shutil
+
+        pid = _slug_id(plugin_id)
+        pdir = self._plugins_dir / pid
+        if not pdir.is_dir():
+            raise KeyError(f"Không tìm thấy plugin '{pid}'.")
+        shutil.rmtree(pdir)
+        return {"ok": True, "deleted": pid, "extensions": self.get_extensions_summary()}
+
+    def save_schedule(self, payload: dict[str, Any]) -> dict[str, Any]:
+        import secrets
+        from datetime import datetime, timedelta, timezone
+
+        self._config.state_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+        try:
+            self._ensure_db_tables_sync(conn)
+            job_id = str(payload.get("id") or "").strip()
+            if job_id and "enabled" in payload and "prompt" not in payload:
+                conn.execute(
+                    "UPDATE schedules SET enabled = ? WHERE id = ?",
+                    (1 if payload["enabled"] else 0, job_id),
+                )
+            else:
+                jid = job_id or f"job_{secrets.token_hex(4)}"
+                name = str(payload.get("name") or "HQ Scheduled Task").strip()[:80]
+                prompt = str(payload.get("prompt") or "").strip()
+                if not prompt:
+                    raise ValueError("Prompt lịch chạy không được để trống.")
+                interval = max(60, min(86400 * 30, int(payload.get("interval_secs") or 3600)))
+                one_shot = 1 if payload.get("one_shot") else 0
+                enabled = 1 if payload.get("enabled", True) else 0
+                cwd = str(payload.get("cwd") or (self._config.workspace_roots[0] if self._config.workspace_roots else Path.home()))
+                next_run = (datetime.now(timezone.utc) + timedelta(seconds=interval)).isoformat()
+                conn.execute(
+                    "INSERT INTO schedules (id, name, prompt, cwd, interval_secs, one_shot, enabled, next_run_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET name=excluded.name, prompt=excluded.prompt, cwd=excluded.cwd, "
+                    "interval_secs=excluded.interval_secs, one_shot=excluded.one_shot, enabled=excluded.enabled, next_run_at=excluded.next_run_at",
+                    (jid, name, prompt, cwd, interval, one_shot, enabled, next_run),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return {"ok": True, "extensions": self.get_extensions_summary()}
+
+    def delete_schedule(self, job_id: str) -> dict[str, Any]:
+        if self._db_path.is_file():
+            conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+            try:
+                self._ensure_db_tables_sync(conn)
+                conn.execute("DELETE FROM schedules WHERE id = ?", (job_id,))
+                conn.commit()
+            finally:
+                conn.close()
+        return {"ok": True, "extensions": self.get_extensions_summary()}

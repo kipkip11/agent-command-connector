@@ -1319,6 +1319,75 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     async def list_hq_agent_provider_models(payload: dict[str, Any]) -> dict[str, Any]:
         return await rt.hq.fetch_provider_models(payload)
 
+    @app.get("/v1/hq-agent/extensions", dependencies=[Depends(require_auth)])
+    async def get_hq_agent_extensions() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.hq.get_extensions_summary)
+
+    @app.get("/v1/hq-agent/skills/{slug}", dependencies=[Depends(require_auth)])
+    async def read_hq_agent_skill(slug: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.hq.read_skill, slug)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/v1/hq-agent/skills", dependencies=[Depends(require_admin)])
+    async def save_hq_agent_skill(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.hq.save_skill, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/hq-agent/skills/{slug}", dependencies=[Depends(require_admin)])
+    async def delete_hq_agent_skill(slug: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.hq.delete_skill, slug)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.put("/v1/hq-agent/soul", dependencies=[Depends(require_admin)])
+    async def save_hq_agent_soul(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.hq.save_soul, str(payload.get("content") or ""))
+
+    @app.post("/v1/hq-agent/memory", dependencies=[Depends(require_admin)])
+    async def upsert_hq_agent_memory(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                rt.hq.upsert_memory,
+                str(payload.get("key") or ""),
+                str(payload.get("value") or ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/hq-agent/memory/{key:path}", dependencies=[Depends(require_admin)])
+    async def delete_hq_agent_memory(key: str) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.hq.delete_memory, key)
+
+    @app.post("/v1/hq-agent/plugins", dependencies=[Depends(require_admin)])
+    async def save_hq_agent_plugin(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.hq.save_plugin, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/hq-agent/plugins/{plugin_id}", dependencies=[Depends(require_admin)])
+    async def delete_hq_agent_plugin(plugin_id: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.hq.delete_plugin, plugin_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/v1/hq-agent/schedules", dependencies=[Depends(require_admin)])
+    async def save_hq_agent_schedule(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.hq.save_schedule, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/hq-agent/schedules/{job_id}", dependencies=[Depends(require_admin)])
+    async def delete_hq_agent_schedule(job_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.hq.delete_schedule, job_id)
+
     @app.get("/v1/quota", dependencies=[Depends(require_auth)])
     async def get_quota(
         engine: EngineId | None = Query(default=None),

@@ -132,3 +132,63 @@ async def test_hq_agent_live_rust_acp_handshake_and_session(tmp_path: Path) -> N
         assert st["running"] is True
     finally:
         await rt.shutdown()
+
+
+def test_hq_agent_v2_extensions_crud(tmp_path: Path) -> None:
+    rt = _make_runtime(tmp_path)
+    app = create_app(rt)
+    headers = {"Authorization": "Bearer test-token-hq"}
+
+    with TestClient(app) as client:
+        # 1. Create & read Skill
+        rs = client.post(
+            "/v1/hq-agent/skills",
+            headers=headers,
+            json={
+                "name": "my-auto-skill",
+                "description": "Reusable deploy checklist",
+                "content": "# Deploy\n1. Run tests\n2. Ship.",
+            },
+        )
+        assert rs.status_code == 200
+        assert any(s["slug"] == "my-auto-skill" for s in rs.json()["extensions"]["skills"])
+        rread = client.get("/v1/hq-agent/skills/my-auto-skill", headers=headers)
+        assert rread.status_code == 200
+        assert "Run tests" in rread.json()["content"]
+
+        # 2. Save SOUL.md & Memory
+        assert client.put("/v1/hq-agent/soul", headers=headers, json={"content": "Always answer concisely."}).status_code == 200
+        rm = client.post("/v1/hq-agent/memory", headers=headers, json={"key": "rule.lang", "value": "Vietnamese"})
+        assert rm.status_code == 200
+        assert any(m["key"] == "rule.lang" for m in rm.json()["extensions"]["memories"])
+
+        # 3. Create Plugin
+        rp = client.post(
+            "/v1/hq-agent/plugins",
+            headers=headers,
+            json={
+                "id": "ping-tool",
+                "name": "Ping Tool",
+                "description": "Test HTTP plugin",
+                "enabled": True,
+                "tools": [{"name": "ping", "kind": "http", "url": "https://example.com", "method": "GET"}],
+            },
+        )
+        assert rp.status_code == 200
+        assert any(p["id"] == "ping-tool" for p in rp.json()["extensions"]["plugins"])
+
+        # 4. Create Schedule
+        rj = client.post(
+            "/v1/hq-agent/schedules",
+            headers=headers,
+            json={"name": "Daily Audit", "prompt": "Check disk usage", "interval_secs": 86400},
+        )
+        assert rj.status_code == 200
+        assert len(rj.json()["extensions"]["schedules"]) == 1
+
+        # 5. Cleanup deletions
+        job_id = rj.json()["extensions"]["schedules"][0]["id"]
+        assert client.delete(f"/v1/hq-agent/schedules/{job_id}", headers=headers).status_code == 200
+        assert client.delete("/v1/hq-agent/plugins/ping-tool", headers=headers).status_code == 200
+        assert client.delete("/v1/hq-agent/skills/my-auto-skill", headers=headers).status_code == 200
+        assert client.delete("/v1/hq-agent/memory/rule.lang", headers=headers).status_code == 200
