@@ -92,14 +92,22 @@ class HermesAdapter:
     engine_name = "Hermes Agent"
     engine_subtitle = "API Server REST + SSE (/v1/runs)"
 
-    def __init__(self, config: GatewayConfig, bus: Any, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        config: GatewayConfig,
+        bus: Any,
+        http_client: httpx.AsyncClient | None = None,
+        memory_hub: Any | None = None,
+    ) -> None:
         self._config = config
         self._bus = bus
+        self._memory_hub = memory_hub
         self._http = http_client or httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None))
         self._owns_client = http_client is None
         self._session_runs: dict[str, str] = {}
         self._session_profiles: dict[str, str | None] = {}
         self._session_aliases: dict[str, str] = {}
+        self._fresh_http_sessions: set[str] = set()
         self._approval_runs: dict[str, tuple[str, str | None, str]] = {}
         self._stream_tasks: dict[str, asyncio.Task[None]] = {}
         self._profile_keys: dict[str, tuple[int, str]] = {}
@@ -749,6 +757,18 @@ class HermesAdapter:
 
     async def _build_context_seed(self, session_id: str, profile: str | None) -> str:
         msgs = await asyncio.to_thread(self._read_db_messages_sync, session_id, profile)
+        if self._memory_hub is not None:
+            try:
+                seed = await asyncio.to_thread(
+                    self._memory_hub.build_handoff_seed,
+                    session_id,
+                    engine="hermes",
+                    fallback_messages=msgs,
+                )
+                if seed:
+                    return seed
+            except Exception:
+                pass
         if not msgs:
             return ""
         lines: list[str] = []
@@ -808,6 +828,7 @@ class HermesAdapter:
             sid = f"hermes_{uuid.uuid4().hex[:10]}"
 
         self._session_profiles[sid] = profile
+        self._fresh_http_sessions.add(sid)
         return {
             "session": {
                 "session_id": sid,
@@ -847,6 +868,20 @@ class HermesAdapter:
 
         prefix = self._prefix(prof)
         target_sid = self._session_aliases.get(session_id, session_id)
+        effective_prompt = prompt
+        if session_id in self._fresh_http_sessions:
+            self._fresh_http_sessions.discard(session_id)
+            if self._memory_hub is not None and cwd:
+                try:
+                    ws_seed = await asyncio.to_thread(
+                        self._memory_hub.build_workspace_recall_seed,
+                        cwd,
+                        exclude_session_id=session_id,
+                    )
+                    if ws_seed:
+                        effective_prompt = f"{ws_seed}\n\n[Yêu cầu hiện tại của người dùng:]\n{prompt}"
+                except Exception:
+                    pass
 
         async def _post_run(sid_for_run: str, text_for_run: str) -> httpx.Response:
             body: dict[str, Any] = {"input": text_for_run, "session_id": sid_for_run}
@@ -862,7 +897,7 @@ class HermesAdapter:
             )
 
         try:
-            resp = await _post_run(target_sid, prompt)
+            resp = await _post_run(target_sid, effective_prompt)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             if self.has_acp_fallback and self._acp_fallback is not None:
                 self._last_mode = "acp"

@@ -56,6 +56,7 @@ from .models import (
     WorkspaceInfo,
 )
 from .session_store import SessionStore
+from .memory_hub import MemoryHub
 from .stream_bus import SessionStreamBus
 from .relay import RelayHubRegistry, RelaySpokeClient
 from .agent_supervisor import HeadlessAgentSupervisor
@@ -77,10 +78,11 @@ class GatewayRuntime:
         self.fleet_store.reset_stale_running_groups()
         self.group_orchestrator = GroupOrchestrator(self)
         self.bus = SessionStreamBus(store=self.store)
-        self.antigravity = AntigravityAdapter(self.config, self.bus)
-        self.hermes = HermesAdapter(self.config, self.bus)
-        self.harness = HarnessAdapter(self.config, self.bus)
-        self.hq = HqAgentAdapter(self.config, self.bus)
+        self.memory_hub = MemoryHub(self.store)
+        self.antigravity = AntigravityAdapter(self.config, self.bus, memory_hub=self.memory_hub)
+        self.hermes = HermesAdapter(self.config, self.bus, memory_hub=self.memory_hub)
+        self.harness = HarnessAdapter(self.config, self.bus, memory_hub=self.memory_hub)
+        self.hq = HqAgentAdapter(self.config, self.bus, memory_hub=self.memory_hub)
         self.supervisor = HeadlessAgentSupervisor(self)
         self.push_notifier = HubPushNotifier(self.config.state_dir)
         self.hub_poller = HubBackgroundPoller(self.push_notifier)
@@ -147,6 +149,18 @@ class GatewayRuntime:
         elif ev_type == "done":
             self.store.update_session_status(session_id, "idle")
             stop_reason = str(data.get("stop_reason") or "completed").strip().lower()
+            try:
+                profile_lbl = ""
+                if engine == "antigravity":
+                    profile_lbl = self.antigravity._auth_email or self.antigravity.profiles.active_profile_id
+                await asyncio.to_thread(
+                    self.memory_hub.record_turn_from_session_store,
+                    session_id,
+                    engine,
+                    profile=profile_lbl,
+                )
+            except Exception:
+                pass
             if stop_reason == "cancelled":
                 self.broadcast_global(
                     "sessions.updated",

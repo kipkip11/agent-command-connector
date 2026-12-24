@@ -415,10 +415,12 @@ class AcpAdapterBase:
         auth_method_id: str | None = None,
         env_overrides: dict[str, str] | None = None,
         approval_decider: Callable[[str, str], bool] | None = None,
+        memory_hub: Any | None = None,
     ) -> None:
         self._command = command
         self._bus = bus
         self._approval_decider = approval_decider
+        self._memory_hub = memory_hub
         self._client = AcpClient(
             command,
             auth_method_id=auth_method_id,
@@ -427,6 +429,7 @@ class AcpAdapterBase:
             on_permission_request=self._on_permission_request,
         )
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._fresh_unseeded_sessions: set[str] = set()
         self._session_aliases: dict[str, str] = {}
         self._reverse_aliases: dict[str, str] = {}
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
@@ -678,6 +681,7 @@ class AcpAdapterBase:
             "model": model,
         }
         self._sessions[sid] = session_meta
+        self._fresh_unseeded_sessions.add(sid)
         return session_meta, self._extract_models(res or {})
 
     async def resume_session(self, session_id: str, cwd: str) -> dict[str, Any]:
@@ -727,7 +731,21 @@ class AcpAdapterBase:
         }
 
     async def _build_context_seed(self, session_id: str) -> str:
-        """Subclasses override to supply compact historical turns when bridging an IDE/desktop session."""
+        """Supply compact historical turns + cross-engine workspace memory when bridging a session."""
+        if self._memory_hub is not None:
+            try:
+                cwd = str((self._sessions.get(session_id) or {}).get("cwd") or "")
+                return str(
+                    await asyncio.to_thread(
+                        self._memory_hub.build_handoff_seed,
+                        session_id,
+                        cwd=cwd,
+                        engine=self.engine_id,
+                    )
+                    or ""
+                )
+            except Exception:
+                return ""
         return ""
 
     async def _bridge_to_fresh_session(
@@ -747,6 +765,7 @@ class AcpAdapterBase:
             reasoning_effort=reasoning_effort,
         )
         target_sid = str(new_meta["session_id"])
+        self._fresh_unseeded_sessions.discard(target_sid)
         self._session_aliases[session_id] = target_sid
         self._reverse_aliases[target_sid] = session_id
         effective_prompt = f"{seed}\n\n[Yêu cầu tiếp theo từ người dùng:]\n{prompt}" if seed else prompt
@@ -809,6 +828,23 @@ class AcpAdapterBase:
             await self._apply_model_config(target_sid, model, reasoning_effort)
         elif reasoning_effort:
             await self._apply_reasoning_config(target_sid, reasoning_effort)
+
+        # On the very first prompt of a brand-new session, inject compact cross-engine/cross-account
+        # workspace episodes from MemoryHub so switching accounts or engines never causes project amnesia!
+        if target_sid in self._fresh_unseeded_sessions:
+            self._fresh_unseeded_sessions.discard(target_sid)
+            if self._memory_hub is not None and effective_prompt == prompt and resume_cwd:
+                try:
+                    ws_seed = await asyncio.to_thread(
+                        self._memory_hub.build_workspace_recall_seed,
+                        resume_cwd,
+                        exclude_session_id=session_id,
+                        exclude_engine="hq" if self.engine_id == "hq" else None,
+                    )
+                    if ws_seed:
+                        effective_prompt = f"{ws_seed}\n\n[Yêu cầu hiện tại của người dùng:]\n{prompt}"
+                except Exception:
+                    pass
 
         return target_sid, effective_prompt
 

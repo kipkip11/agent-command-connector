@@ -139,7 +139,7 @@ class AntigravityAdapter(AcpAdapterBase):
     engine_name = "Antigravity IDE"
     engine_subtitle = "ACP v1 + IDE ConversationService"
 
-    def __init__(self, config: GatewayConfig, bus: Any) -> None:
+    def __init__(self, config: GatewayConfig, bus: Any, memory_hub: Any | None = None) -> None:
         self.profiles = AntigravityProfileManager(config.state_dir)
         self.login_manager = AntigravityRemoteLoginManager(self.profiles)
         cmd = self.profiles.build_acp_command(config.agy_bin)
@@ -148,6 +148,7 @@ class AntigravityAdapter(AcpAdapterBase):
             bus,
             auth_method_id="oauth-personal",
             approval_decider=config.should_auto_approve,
+            memory_hub=memory_hub,
         )
         self._config = config
         self._apply_active_profile_to_client()
@@ -293,6 +294,9 @@ class AntigravityAdapter(AcpAdapterBase):
 
     async def activate_profile(self, profile_id: str) -> dict[str, Any]:
         rec = self.profiles.set_active_profile(profile_id)
+        if self._memory_hub is not None:
+            account_lbl = rec.email or rec.name or rec.id
+            self._memory_hub.note_account_switch("antigravity", account_lbl)
         self._apply_active_profile_to_client()
         await self.reconnect()
         self._auth_email = rec.email or None
@@ -819,11 +823,27 @@ class AntigravityAdapter(AcpAdapterBase):
         return await asyncio.to_thread(self._read_session_messages_sync, session_id)
 
     async def _build_context_seed(self, session_id: str) -> str:
-        msgs = await self.get_session_messages(session_id)
-        if not msgs:
+        fallback_msgs = await self.get_session_messages(session_id)
+        # Priority: Gateway MemoryHub (merges 100% of multi-hop turns across Gmail A -> B -> C
+        # in central SQLite SessionStore + IDE transcript fallback + cross-engine workspace episodes!)
+        if self._memory_hub is not None:
+            try:
+                cwd = str((self._sessions.get(session_id) or {}).get("cwd") or "")
+                seed = await asyncio.to_thread(
+                    self._memory_hub.build_handoff_seed,
+                    session_id,
+                    cwd=cwd,
+                    engine="antigravity",
+                    fallback_messages=fallback_msgs,
+                )
+                if seed:
+                    return seed
+            except Exception:
+                pass
+        if not fallback_msgs:
             return ""
         lines: list[str] = []
-        for m in msgs[-8:]:
+        for m in fallback_msgs[-8:]:
             role = m.get("role")
             content = str(m.get("content") or "").strip()
             if role not in ("user", "assistant") or not content:

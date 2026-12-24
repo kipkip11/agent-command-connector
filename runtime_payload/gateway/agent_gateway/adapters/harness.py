@@ -55,12 +55,13 @@ class HarnessAdapter(AcpAdapterBase):
     engine_name = "DeepSeek Harness"
     engine_subtitle = "ACP v1 stdio + DSH Workspace Sync"
 
-    def __init__(self, config: GatewayConfig, bus: Any) -> None:
+    def __init__(self, config: GatewayConfig, bus: Any, memory_hub: Any | None = None) -> None:
         super().__init__(
             config.harness_cmd,
             bus,
             auth_method_id="default",
             approval_decider=config.should_auto_approve,
+            memory_hub=memory_hub,
         )
         self._config = config
         self._projcache_mem: tuple[tuple[int, int, int, str | None], dict[str, dict[str, Any]]] | None = None
@@ -310,6 +311,20 @@ class HarnessAdapter(AcpAdapterBase):
 
     async def _build_context_seed(self, session_id: str) -> str:
         msgs = await self.get_session_messages(session_id)
+        if self._memory_hub is not None:
+            try:
+                cwd = str((self._sessions.get(session_id) or {}).get("cwd") or "")
+                seed = await asyncio.to_thread(
+                    self._memory_hub.build_handoff_seed,
+                    session_id,
+                    cwd=cwd,
+                    engine="harness",
+                    fallback_messages=msgs,
+                )
+                if seed:
+                    return seed
+            except Exception:
+                pass
         if not msgs:
             return ""
         lines: list[str] = []

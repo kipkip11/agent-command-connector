@@ -155,7 +155,7 @@ class HqAgentAdapter(AcpAdapterBase):
     engine_name = "HQ Agent"
     engine_subtitle = "Rust Native ACP · Custom API & MCP"
 
-    def __init__(self, config: GatewayConfig, bus: Any) -> None:
+    def __init__(self, config: GatewayConfig, bus: Any, memory_hub: Any | None = None) -> None:
         env_overrides = {
             "AGENT_COMMAND_STATE_DIR": str(config.state_dir),
             "HQ_AGENT_CONFIG": str(config.state_dir / "hq_agent.json"),
@@ -167,6 +167,7 @@ class HqAgentAdapter(AcpAdapterBase):
             auth_method_id=None,
             env_overrides=env_overrides,
             approval_decider=config.should_auto_approve,
+            memory_hub=memory_hub,
         )
         self._config = config
         self._config_path = config.state_dir / "hq_agent.json"
