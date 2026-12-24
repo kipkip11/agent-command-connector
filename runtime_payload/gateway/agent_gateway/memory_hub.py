@@ -1,13 +1,47 @@
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+import subprocess
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .session_store import SessionStore
+
+_ENGINE_LABELS: dict[str, str] = {
+    "antigravity": "Antigravity IDE",
+    "hq": "HQ Agent",
+    "hermes": "Hermes Agent",
+    "harness": "DeepSeek Harness",
+}
+
+_QUOTA_ERROR_MARKERS = (
+    "quota reached",
+    "individual quota",
+    "insufficient_quota",
+    "exceeded your current quota",
+    "rate limit",
+    "rate_limit",
+    "http 429",
+    "status 429",
+    "too many requests",
+    "credit balance is too low",
+    "out of tokens",
+    "hết quota",
+    "hết token",
+)
+
+
+def is_quota_exhausted_error(text: str | None) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in _QUOTA_ERROR_MARKERS)
+
+
+def _engine_label(engine: str) -> str:
+    return _ENGINE_LABELS.get((engine or "").strip().lower(), engine or "Agent")
 
 _FILE_PATH_RE = re.compile(
     r"(?:(?:/Users/|/home/|/var/|/tmp/|/opt/|/etc/|[A-Za-z]:\\)[^\s'\"`<>|,;:\)\]]{2,180}|"
@@ -99,6 +133,20 @@ class MemoryHub:
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_shared_episodes_session ON shared_episodes(session_id, id DESC)"
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_handoffs (
+                    target_session_id TEXT PRIMARY KEY,
+                    source_engine TEXT NOT NULL,
+                    source_session_id TEXT NOT NULL,
+                    target_engine TEXT NOT NULL,
+                    workspace_cwd TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT 'manual',
+                    seed_text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
             )
             self._conn.commit()
 
@@ -519,3 +567,430 @@ class MemoryHub:
             else:
                 final_seed = final_seed[:max_chars]
         return final_seed
+
+    def save_pending_handoff(
+        self,
+        *,
+        target_session_id: str,
+        source_engine: str,
+        source_session_id: str,
+        target_engine: str,
+        workspace_cwd: str,
+        seed_text: str,
+        reason: str = "manual",
+    ) -> None:
+        """Persist a one-shot cross-engine handoff packet in SQLite so it survives restarts
+        and is injected cleanly on the target session's first prompt."""
+        clean_seed = (seed_text or "").strip()
+        if not target_session_id or not clean_seed:
+            return
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO pending_handoffs (
+                    target_session_id, source_engine, source_session_id, target_engine,
+                    workspace_cwd, reason, seed_text, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(target_session_id) DO UPDATE SET
+                    source_engine = excluded.source_engine,
+                    source_session_id = excluded.source_session_id,
+                    target_engine = excluded.target_engine,
+                    workspace_cwd = excluded.workspace_cwd,
+                    reason = excluded.reason,
+                    seed_text = excluded.seed_text,
+                    created_at = excluded.created_at
+                """,
+                (
+                    target_session_id,
+                    source_engine,
+                    source_session_id,
+                    target_engine,
+                    normalize_workspace_cwd(workspace_cwd),
+                    reason or "manual",
+                    clean_seed,
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def consume_pending_handoff(self, target_session_id: str) -> str | None:
+        """Atomically fetch and remove the pending handoff seed for `target_session_id` (exactly once)."""
+        if not target_session_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT seed_text FROM pending_handoffs WHERE target_session_id = ?",
+                (target_session_id,),
+            ).fetchone()
+            if not row:
+                return None
+            seed = str(row["seed_text"] or "").strip()
+            self._conn.execute(
+                "DELETE FROM pending_handoffs WHERE target_session_id = ?",
+                (target_session_id,),
+            )
+            self._conn.commit()
+            return seed or None
+
+    def peek_pending_handoff(self, target_session_id: str) -> dict[str, Any] | None:
+        if not target_session_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pending_handoffs WHERE target_session_id = ?",
+                (target_session_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _collect_git_snapshot(workspace_cwd: str) -> dict[str, Any]:
+        info: dict[str, Any] = {"branch": "", "status_lines": [], "diff_stat": ""}
+        if not workspace_cwd:
+            return info
+        p = Path(workspace_cwd)
+        if not p.is_dir():
+            return info
+        try:
+            br = subprocess.run(
+                ["git", "-C", str(p), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if br.returncode != 0:
+                return info
+            info["branch"] = br.stdout.strip()
+            st = subprocess.run(
+                ["git", "-C", str(p), "status", "--short"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if st.returncode == 0 and st.stdout.strip():
+                info["status_lines"] = [
+                    line.rstrip() for line in st.stdout.splitlines()[:25] if line.strip()
+                ]
+            df = subprocess.run(
+                ["git", "-C", str(p), "diff", "--stat"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if df.returncode == 0 and df.stdout.strip():
+                info["diff_stat"] = _truncate(df.stdout.strip(), 700)
+        except Exception:
+            pass
+        return info
+
+    @staticmethod
+    def _default_antigravity_brain_roots(extra_roots: list[Path] | None = None) -> list[Path]:
+        roots: list[Path] = []
+        seen: set[str] = set()
+        home = Path.home()
+        candidates: list[Path] = list(extra_roots or [])
+        candidates.extend(
+            [
+                home / ".gemini" / "antigravity" / "brain",
+                home / ".gemini" / "antigravity-cli" / "brain",
+            ]
+        )
+        profiles_dir = home / ".agent-command" / "antigravity-profiles"
+        if profiles_dir.is_dir():
+            for prof in profiles_dir.iterdir():
+                if prof.is_dir():
+                    candidates.append(prof / "home" / ".gemini" / "antigravity-cli" / "brain")
+                    candidates.append(prof / "home" / ".gemini" / "antigravity" / "brain")
+        for c in candidates:
+            key = str(c)
+            if key not in seen and c.is_dir():
+                seen.add(key)
+                roots.append(c)
+        return roots
+
+    @classmethod
+    def _collect_brain_artifacts(
+        cls,
+        session_id: str,
+        extra_roots: list[Path] | None = None,
+        max_chars: int = 1200,
+    ) -> list[tuple[str, str]]:
+        """Collect concise Markdown plans/reports created inside Antigravity IDE's brain/<session_id>/."""
+        if not session_id:
+            return []
+        found: list[tuple[float, str, str]] = []
+        for root in cls._default_antigravity_brain_roots(extra_roots):
+            sdir = root / session_id
+            if not sdir.is_dir():
+                continue
+            for md in sdir.glob("*.md"):
+                if not md.is_file() or md.name.startswith("."):
+                    continue
+                try:
+                    mtime = md.stat().st_mtime
+                    txt = md.read_text(encoding="utf-8", errors="ignore").strip()
+                    if txt:
+                        found.append((mtime, md.name, _truncate(txt, 600)))
+                except Exception:
+                    continue
+        found.sort(key=lambda x: x[0], reverse=True)
+        out: list[tuple[str, str]] = []
+        used = 0
+        for _, name, snippet in found[:3]:
+            if used + len(snippet) > max_chars and out:
+                break
+            out.append((name, snippet))
+            used += len(snippet)
+        return out
+
+    @staticmethod
+    def _collect_project_guides(workspace_cwd: str, max_chars: int = 800) -> str:
+        if not workspace_cwd:
+            return ""
+        root = Path(workspace_cwd)
+        if not root.is_dir():
+            return ""
+        parts: list[str] = []
+        used = 0
+        for fname in ("AGENTS.md", "CLAUDE.md", "DESIGN.md"):
+            fp = root / fname
+            if fp.is_file():
+                try:
+                    raw = fp.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw:
+                        take = min(450, max(160, max_chars - used))
+                        parts.append(f"({fname}): {_truncate(raw, take)}")
+                        used += take
+                        if used >= max_chars:
+                            break
+                except Exception:
+                    continue
+        return "\n".join(parts)
+
+    @classmethod
+    def _parse_antigravity_transcript_file(cls, path: Path) -> tuple[list[dict[str, Any]], str]:
+        """Parse an Antigravity IDE/CLI `transcript.jsonl` into clean user/assistant messages + inferred workspace."""
+        messages: list[dict[str, Any]] = []
+        inferred_cwd = ""
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            return messages, inferred_cwd
+        for raw_line in lines[-120:]:
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                obj = json.loads(raw_line)
+            except Exception:
+                continue
+            step_type = str(obj.get("type") or "")
+            content = str(obj.get("content") or obj.get("text") or "").strip()
+            if not inferred_cwd and content:
+                m_ws = re.search(r"Workspace:\s*([^\n\r]+)", content)
+                if m_ws:
+                    cand = m_ws.group(1).strip()
+                    if Path(cand).is_dir():
+                        inferred_cwd = cand
+            if step_type == "USER_INPUT":
+                m_req = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+                clean_u = (m_req.group(1) if m_req else content).strip()
+                if clean_u:
+                    messages.append({"role": "user", "content": clean_u})
+            elif step_type == "PLANNER_RESPONSE" and content:
+                messages.append({"role": "assistant", "content": content})
+        return messages, inferred_cwd
+
+    @classmethod
+    def find_latest_antigravity_session(
+        cls,
+        workspace_cwd: str = "",
+        *,
+        source_session_id: str | None = None,
+        extra_roots: list[Path] | None = None,
+    ) -> dict[str, Any] | None:
+        """Auto-discover the latest Antigravity IDE/CLI conversation on disk (optionally matching workspace)."""
+        norm_target = normalize_workspace_cwd(workspace_cwd).lower()
+        candidates: list[tuple[float, str, Path]] = []
+        for root in cls._default_antigravity_brain_roots(extra_roots):
+            for sdir in root.iterdir():
+                if not sdir.is_dir():
+                    continue
+                sid = sdir.name
+                if source_session_id and sid != source_session_id:
+                    continue
+                tfile = sdir / ".system_generated" / "logs" / "transcript.jsonl"
+                if tfile.is_file():
+                    try:
+                        candidates.append((tfile.stat().st_mtime, sid, tfile))
+                    except Exception:
+                        continue
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        if not candidates:
+            return None
+
+        best_fallback: dict[str, Any] | None = None
+        for _, sid, tfile in candidates[:15]:
+            msgs, inferred_cwd = cls._parse_antigravity_transcript_file(tfile)
+            if not msgs:
+                continue
+            item = {
+                "session_id": sid,
+                "transcript_path": str(tfile),
+                "brain_dir": str(tfile.parent.parent.parent),
+                "messages": msgs,
+                "workspace_cwd": inferred_cwd or workspace_cwd,
+            }
+            if best_fallback is None:
+                best_fallback = item
+            if norm_target:
+                blob = (inferred_cwd + " " + " ".join(m["content"][:400] for m in msgs[-6:])).lower()
+                if norm_target in blob or Path(norm_target).name in blob:
+                    return item
+            else:
+                return item
+        return best_fallback
+
+    def build_cross_engine_handoff(
+        self,
+        *,
+        source_engine: str,
+        source_session_id: str,
+        target_engine: str,
+        cwd: str = "",
+        reason: str = "manual",
+        fallback_messages: list[dict[str, Any]] | None = None,
+        extra_brain_roots: list[Path] | None = None,
+        max_chars: int = 7600,
+    ) -> dict[str, Any]:
+        """Build a 5-Layer Universal Project Handoff Packet when switching across agents
+        (e.g., Antigravity IDE out of quota -> HQ Agent / Hermes / DeepSeek Harness)
+        so the target agent understands the project & in-flight work identically to the original agent.
+        """
+        session_meta = self._store.get_session(source_session_id) or {}
+        eff_cwd = normalize_workspace_cwd(cwd or str(session_meta.get("cwd") or ""))
+        src_label = _engine_label(source_engine)
+        dst_label = _engine_label(target_engine)
+        reason_text = (
+            "Agent nguồn hết token/quota — cần nối tiếp ngay"
+            if reason == "quota_exhausted"
+            else "Người dùng chủ động chuyển tiếp sang agent khác"
+        )
+
+        header = (
+            f"[BÀN GIAO DỰ ÁN XUYÊN AGENT: {src_label} → {dst_label}]\n"
+            f"Lý do: {reason_text}.\n"
+            f"Phiên nguồn: `{source_engine}/{source_session_id}`\n"
+            "CHỈ DẪN BẮT BUỘC: Toàn bộ lịch sử, kế hoạch, hiện trường Git và các file bên dưới ĐÃ ĐƯỢC THỰC HIỆN bởi agent trước. "
+            "Hãy kế thừa trọn vẹn ngữ cảnh dự án, KHÔNG hỏi lại yêu cầu cũ, KHÔNG làm lại bước đã xong, và tiếp tục trực tiếp từ điểm đang dừng."
+        )
+
+        blocks: list[str] = [header]
+        if eff_cwd:
+            blocks.append(f"Workspace dự án: `{eff_cwd}`")
+
+        # Layer 3: Live Git Field State (branch, modified files, diff --stat)
+        git_info = self._collect_git_snapshot(eff_cwd)
+        if git_info["branch"] or git_info["status_lines"]:
+            git_lines = [f"[Hiện trường Git trực tiếp — nhánh `{git_info['branch'] or 'HEAD'}`:]"]
+            if git_info["status_lines"]:
+                git_lines.append("Các file đang thay đổi (git status --short):")
+                git_lines.extend(f"  {l}" for l in git_info["status_lines"][:18])
+            if git_info["diff_stat"]:
+                git_lines.append(f"Tóm tắt diff:\n{git_info['diff_stat']}")
+            blocks.append("\n".join(git_lines))
+
+        # Layer 2: Antigravity Brain Artifacts (plans, reports, checklists)
+        artifacts = self._collect_brain_artifacts(source_session_id, extra_roots=extra_brain_roots)
+        if artifacts:
+            art_lines = ["[Kế hoạch & Artifact của phiên gốc:]"]
+            for name, snippet in artifacts:
+                art_lines.append(f"### {name}\n{snippet}")
+            blocks.append("\n".join(art_lines))
+
+        # Layer 1: Conversation Turns & Tools (SessionStore + Source Adapter fallback)
+        turns = self.reconstruct_session_turns(source_session_id)
+        all_files: list[str] = []
+        seen_files: set[str] = set()
+        conv_entries: list[str] = []
+
+        if fallback_messages and len(turns) < 3:
+            existing_snippets = {t["user"][:80].strip() for t in turns if t.get("user")}
+            for m in fallback_messages[-10:]:
+                role = m.get("role")
+                content = str(m.get("content") or "").strip()
+                if role not in ("user", "assistant") or not content:
+                    continue
+                if role == "user" and content[:80].strip() in existing_snippets:
+                    continue
+                tag = "User" if role == "user" else f"{src_label}"
+                conv_entries.append(f"{tag}: {_truncate(content, 750)}")
+                for f in _extract_file_refs(content):
+                    if f not in seen_files:
+                        seen_files.add(f)
+                        all_files.append(f)
+
+        if turns:
+            recent = turns[-10:]
+            total = len(recent)
+            for idx, t in enumerate(recent):
+                is_recent = idx >= max(0, total - 4)
+                u_cap = 650 if is_recent else 260
+                a_cap = 950 if is_recent else 360
+                parts: list[str] = []
+                if t["user"]:
+                    parts.append(f"User: {_truncate(t['user'], u_cap)}")
+                if t["tools"]:
+                    parts.append(f"[Công cụ đã chạy]: {', '.join(t['tools'][:6])}")
+                if t["assistant"]:
+                    parts.append(f"{src_label}: {_truncate(t['assistant'], a_cap)}")
+                for f in _extract_file_refs(f"{t['user']} {' '.join(t['tools'])} {t['assistant']}"):
+                    if f not in seen_files:
+                        seen_files.add(f)
+                        all_files.append(f)
+                if parts:
+                    conv_entries.append("\n".join(parts))
+
+        if all_files:
+            blocks.append(f"Các file liên quan đã chạm tới: {', '.join(all_files[:15])}")
+        if conv_entries:
+            blocks.append("[Mạch hội thoại & công việc đã làm:]\n" + "\n---\n".join(conv_entries))
+
+        # Layer 4: Project Guidelines (AGENTS.md / DESIGN.md) + MemoryHub Workspace Episodes
+        guides = self._collect_project_guides(eff_cwd)
+        if guides:
+            blocks.append(f"[Quy ước dự án:]\n{guides}")
+
+        current_len = sum(len(b) for b in blocks)
+        remaining = max_chars - current_len - 40
+        if eff_cwd and remaining >= 320:
+            ws_block = self.build_workspace_recall_seed(
+                eff_cwd,
+                exclude_session_id=source_session_id,
+                max_chars=min(1200, remaining),
+            )
+            if ws_block:
+                blocks.append(ws_block)
+
+        seed_text = "\n\n".join(blocks).strip()
+        if len(seed_text) > max_chars:
+            head_keep = min(len(header) + 650, 1500)
+            tail_keep = max_chars - head_keep - 60
+            seed_text = (
+                seed_text[:head_keep].rstrip()
+                + "\n...(phần đầu lịch sử đã được rút gọn tự động)...\n"
+                + seed_text[-tail_keep:].lstrip()
+            )
+
+        return {
+            "seed_text": seed_text,
+            "workspace_cwd": eff_cwd,
+            "git_branch": git_info["branch"],
+            "git_changed_count": len(git_info["status_lines"]),
+            "artifacts_count": len(artifacts),
+            "turns_count": len(conv_entries),
+            "files_count": len(all_files),
+        }

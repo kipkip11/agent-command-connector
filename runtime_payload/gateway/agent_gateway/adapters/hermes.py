@@ -869,7 +869,25 @@ class HermesAdapter:
         prefix = self._prefix(prof)
         target_sid = self._session_aliases.get(session_id, session_id)
         effective_prompt = prompt
-        if session_id in self._fresh_http_sessions:
+        consumed_handoff = False
+        if self._memory_hub is not None:
+            try:
+                handoff_seed = await asyncio.to_thread(
+                    self._memory_hub.consume_pending_handoff,
+                    session_id,
+                )
+                if not handoff_seed and target_sid != session_id:
+                    handoff_seed = await asyncio.to_thread(
+                        self._memory_hub.consume_pending_handoff,
+                        target_sid,
+                    )
+                if handoff_seed:
+                    effective_prompt = f"{handoff_seed}\n\n[Yêu cầu tiếp theo từ người dùng:]\n{prompt}"
+                    consumed_handoff = True
+                    self._fresh_http_sessions.discard(session_id)
+            except Exception:
+                pass
+        if not consumed_handoff and session_id in self._fresh_http_sessions:
             self._fresh_http_sessions.discard(session_id)
             if self._memory_hub is not None and cwd:
                 try:

@@ -829,9 +829,30 @@ class AcpAdapterBase:
         elif reasoning_effort:
             await self._apply_reasoning_config(target_sid, reasoning_effort)
 
-        # On the very first prompt of a brand-new session, inject compact cross-engine/cross-account
-        # workspace episodes from MemoryHub so switching accounts or engines never causes project amnesia!
-        if target_sid in self._fresh_unseeded_sessions:
+        # Priority 1: Explicit Cross-Agent Handoff Packet saved in SQLite `pending_handoffs`
+        # (e.g., Antigravity out of quota -> HQ Agent / Hermes / Harness). Consumed exactly once!
+        consumed_handoff = False
+        if self._memory_hub is not None and effective_prompt == prompt:
+            try:
+                handoff_seed = await asyncio.to_thread(
+                    self._memory_hub.consume_pending_handoff,
+                    session_id,
+                )
+                if not handoff_seed and target_sid != session_id:
+                    handoff_seed = await asyncio.to_thread(
+                        self._memory_hub.consume_pending_handoff,
+                        target_sid,
+                    )
+                if handoff_seed:
+                    effective_prompt = f"{handoff_seed}\n\n[Yêu cầu tiếp theo từ người dùng:]\n{prompt}"
+                    consumed_handoff = True
+                    self._fresh_unseeded_sessions.discard(target_sid)
+            except Exception:
+                pass
+
+        # Priority 2: On the very first prompt of a brand-new session (non-handoff), inject compact
+        # cross-engine workspace episodes from MemoryHub so switching engines never causes amnesia!
+        if not consumed_handoff and target_sid in self._fresh_unseeded_sessions:
             self._fresh_unseeded_sessions.discard(target_sid)
             if self._memory_hub is not None and effective_prompt == prompt and resume_cwd:
                 try:

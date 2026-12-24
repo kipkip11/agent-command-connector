@@ -107,6 +107,28 @@ class SendPromptRequest(BaseModel):
     attachments: list[AttachmentRef] = Field(default_factory=list)
 
 
+class HandoffSessionRequest(BaseModel):
+    target_engine: EngineId
+    target_model: str | None = None
+    target_profile: str | None = None
+    cwd: str | None = None
+    source_profile: str | None = None
+    reason: str = "manual"  # "manual" | "quota_exhausted"
+    auto_continue: bool = False
+    initial_prompt: str | None = None
+
+
+class IdeHandoffRequest(BaseModel):
+    target_engine: EngineId = "hq"
+    target_model: str | None = None
+    target_profile: str | None = None
+    cwd: str | None = None
+    source_session_id: str | None = None
+    reason: str = "quota_exhausted"
+    auto_continue: bool = False
+    initial_prompt: str | None = None
+
+
 class SteerRequest(BaseModel):
     text: str = Field(min_length=1)
 

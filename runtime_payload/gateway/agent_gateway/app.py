@@ -46,6 +46,8 @@ from .models import (
     CreateSessionRequest,
     DeviceEnrollRequest,
     EngineId,
+    HandoffSessionRequest,
+    IdeHandoffRequest,
     RenameAntigravityProfileRequest,
     RenameMachineRequest,
     SendPromptRequest,
@@ -56,7 +58,7 @@ from .models import (
     WorkspaceInfo,
 )
 from .session_store import SessionStore
-from .memory_hub import MemoryHub
+from .memory_hub import MemoryHub, is_quota_exhausted_error
 from .stream_bus import SessionStreamBus
 from .relay import RelayHubRegistry, RelaySpokeClient
 from .agent_supervisor import HeadlessAgentSupervisor
@@ -1847,9 +1849,245 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                     f"Lỗi kết nối/xác thực ACP ({msg}). "
                     "Nếu bạn vừa đổi tài khoản, hãy bấm 'Làm mới kết nối ACP' hoặc chạy 'agy login' trên máy chủ."
                 )
-            await rt.bus.publish(session_id, engine, "error", {"message": msg})
+            await rt.bus.publish(
+                session_id,
+                engine,
+                "error",
+                {
+                    "message": msg,
+                    "quota_exhausted": is_quota_exhausted_error(msg),
+                    "handoff_suggested": is_quota_exhausted_error(msg),
+                },
+            )
             await rt.bus.publish(session_id, engine, "done", {"stop_reason": "error"})
             raise HTTPException(status_code=502, detail=msg) from exc
+
+    async def _execute_cross_agent_handoff(
+        *,
+        source_engine: EngineId,
+        source_session_id: str,
+        target_engine: EngineId,
+        cwd: str | None,
+        source_profile: str | None,
+        target_model: str | None,
+        target_profile: str | None,
+        reason: str,
+        auto_continue: bool,
+        initial_prompt: str | None,
+        fallback_messages_override: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        src_meta = rt.store.get_session(source_session_id) or {}
+        eff_cwd = _resolve_existing_cwd(
+            cwd or str(src_meta.get("cwd") or ""),
+            fallback_to_default=True,
+        ) or str(rt.config.resolve_workspace(None))
+
+        src_adapter = rt.adapter_for(source_engine)
+        fallback_msgs: list[dict[str, Any]] = list(fallback_messages_override or [])
+        if not fallback_msgs and hasattr(src_adapter, "get_session_messages"):
+            try:
+                fallback_msgs = await src_adapter.get_session_messages(
+                    source_session_id,
+                    profile=source_profile or src_meta.get("profile"),
+                )
+            except Exception:
+                fallback_msgs = []
+
+        extra_brain_roots: list[Path] = []
+        if getattr(rt.config, "antigravity_home", None):
+            extra_brain_roots.append(Path(rt.config.antigravity_home) / "brain")
+
+        packet = await asyncio.to_thread(
+            rt.memory_hub.build_cross_engine_handoff,
+            source_engine=source_engine,
+            source_session_id=source_session_id,
+            target_engine=target_engine,
+            cwd=eff_cwd,
+            reason=reason,
+            fallback_messages=fallback_msgs,
+            extra_brain_roots=extra_brain_roots,
+        )
+        seed_text = str(packet["seed_text"])
+        orig_title = str(src_meta.get("title") or "").strip()
+        base_title = orig_title or Path(eff_cwd).name or "Dự án"
+        new_title = f"{base_title} (→ {target_engine.upper()})"
+
+        dst_adapter = rt.adapter_for(target_engine)
+        created = await dst_adapter.create_session(
+            eff_cwd,
+            title=new_title,
+            profile=target_profile,
+            model=target_model,
+        )
+        dst_sess = created.get("session") or {}
+        target_sid = str(dst_sess.get("session_id") or "")
+        if not target_sid:
+            raise HTTPException(status_code=502, detail=f"Không tạo được phiên mới trên {target_engine}.")
+
+        rt.store.upsert_session(
+            session_id=target_sid,
+            engine=target_engine,
+            title=str(dst_sess.get("title") or new_title),
+            cwd=str(dst_sess.get("cwd") or eff_cwd),
+            profile=target_profile or dst_sess.get("profile"),
+            model=target_model or dst_sess.get("model"),
+            status="running" if (auto_continue or (initial_prompt or "").strip()) else "idle",
+        )
+        rt.memory_hub.save_pending_handoff(
+            target_session_id=target_sid,
+            source_engine=source_engine,
+            source_session_id=source_session_id,
+            target_engine=target_engine,
+            workspace_cwd=eff_cwd,
+            seed_text=seed_text,
+            reason=reason,
+        )
+
+        banner_parts = [
+            f"🔄 Đã bàn giao ngữ cảnh dự án từ **{source_engine.upper()}** sang **{target_engine.upper()}**",
+            f"Workspace: `{eff_cwd}`",
+        ]
+        if packet.get("git_branch"):
+            banner_parts.append(
+                f"Git: `{packet['git_branch']}` ({packet['git_changed_count']} file đang thay đổi)"
+            )
+        if packet.get("artifacts_count"):
+            banner_parts.append(f"Kế hoạch/Artifacts: {packet['artifacts_count']}")
+        banner_parts.append(f"Lịch sử bàn giao: {packet['turns_count']} lượt ({len(seed_text)} ký tự)")
+
+        await rt.bus.publish(
+            target_sid,
+            target_engine,
+            "system.handoff",
+            {
+                "source_engine": source_engine,
+                "source_session_id": source_session_id,
+                "target_engine": target_engine,
+                "workspace_cwd": eff_cwd,
+                "reason": reason,
+                "summary": " · ".join(banner_parts),
+                "handoff_chars": len(seed_text),
+            },
+        )
+        rt.broadcast_global(
+            "sessions.updated",
+            {
+                "reason": "handoff",
+                "session_id": target_sid,
+                "engine": target_engine,
+                "source_engine": source_engine,
+                "source_session_id": source_session_id,
+            },
+        )
+
+        auto_started = False
+        run_id: str | None = None
+        follow_up = (initial_prompt or "").strip()
+        if auto_continue and not follow_up:
+            follow_up = "Hãy tiếp tục trực tiếp công việc đang làm dở từ phiên bàn giao trên."
+        if follow_up:
+            await rt.bus.publish(
+                target_sid,
+                target_engine,
+                "user.message",
+                {"text": follow_up, "attachments": []},
+            )
+            run_res = await dst_adapter.start_prompt(
+                target_sid,
+                follow_up,
+                cwd=eff_cwd,
+                profile=target_profile,
+                model=target_model,
+            )
+            auto_started = True
+            run_id = str(run_res.get("run_id") or "") if isinstance(run_res, dict) else None
+
+        return {
+            "ok": True,
+            "source_engine": source_engine,
+            "source_session_id": source_session_id,
+            "target_engine": target_engine,
+            "session": dst_sess,
+            "models": created.get("models") or [],
+            "handoff_chars": len(seed_text),
+            "git_branch": packet["git_branch"],
+            "git_changed_count": packet["git_changed_count"],
+            "artifacts_count": packet["artifacts_count"],
+            "turns_count": packet["turns_count"],
+            "auto_started": auto_started,
+            "run_id": run_id,
+        }
+
+    @app.post("/v1/sessions/{engine}/{session_id}/handoff", dependencies=[Depends(require_admin)])
+    async def handoff_session(
+        engine: EngineId,
+        session_id: str,
+        req: HandoffSessionRequest,
+    ) -> dict[str, Any]:
+        """Seamlessly hand off an active or quota-exhausted session to another engine
+        (e.g. Antigravity -> HQ Agent / Hermes / DeepSeek Harness) preserving full project context."""
+        if req.target_engine == engine:
+            raise HTTPException(
+                status_code=400,
+                detail="Agent đích phải khác agent nguồn khi bàn giao xuyên agent.",
+            )
+        try:
+            return await _execute_cross_agent_handoff(
+                source_engine=engine,
+                source_session_id=session_id,
+                target_engine=req.target_engine,
+                cwd=req.cwd,
+                source_profile=req.source_profile,
+                target_model=req.target_model,
+                target_profile=req.target_profile,
+                reason=req.reason,
+                auto_continue=req.auto_continue,
+                initial_prompt=req.initial_prompt,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Bàn giao sang {req.target_engine} thất bại: {exc}") from exc
+
+    @app.post("/v1/handoff/from-ide", dependencies=[Depends(require_admin)])
+    async def handoff_from_antigravity_ide(req: IdeHandoffRequest) -> dict[str, Any]:
+        """Auto-discover the latest Antigravity IDE conversation on this machine and hand it off
+        seamlessly to HQ Agent, Hermes Agent, or DeepSeek Harness."""
+        extra_roots: list[Path] = []
+        if getattr(rt.config, "antigravity_home", None):
+            extra_roots.append(Path(rt.config.antigravity_home) / "brain")
+        found = await asyncio.to_thread(
+            MemoryHub.find_latest_antigravity_session,
+            req.cwd or "",
+            source_session_id=req.source_session_id,
+            extra_roots=extra_roots,
+        )
+        if not found:
+            raise HTTPException(
+                status_code=404,
+                detail="Không tìm thấy phiên hội thoại Antigravity IDE nào trên máy này để bàn giao.",
+            )
+        eff_cwd = req.cwd or found.get("workspace_cwd") or ""
+        try:
+            res = await _execute_cross_agent_handoff(
+                source_engine="antigravity",
+                source_session_id=str(found["session_id"]),
+                target_engine=req.target_engine,
+                cwd=eff_cwd,
+                source_profile=None,
+                target_model=req.target_model,
+                target_profile=req.target_profile,
+                reason=req.reason,
+                auto_continue=req.auto_continue,
+                initial_prompt=req.initial_prompt,
+                fallback_messages_override=found.get("messages") or [],
+            )
+            res["ide_transcript_path"] = found.get("transcript_path")
+            return res
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Bàn giao từ Antigravity IDE thất bại: {exc}") from exc
 
     @app.post("/v1/sessions/{engine}/{session_id}/steer", dependencies=[Depends(require_admin)])
     async def steer_session(engine: EngineId, session_id: str, req: SteerRequest) -> dict[str, Any]:

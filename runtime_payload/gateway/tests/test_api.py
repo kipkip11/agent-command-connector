@@ -382,7 +382,10 @@ def test_acp_bridge_for_desktop_ide_session_and_hermes_profile_keys(tmp_path: Pa
     )
     assert pr.status_code == 200
     import time
-    time.sleep(0.1)
+    for _ in range(30):
+        if seen_acp_prompts:
+            break
+        time.sleep(0.05)
     assert seen_acp_prompts
     assert seen_acp_prompts[0][0] == "acp-bridged-99"
     assert "Previous turn" in seen_acp_prompts[0][1]
