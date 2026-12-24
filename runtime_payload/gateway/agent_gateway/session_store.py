@@ -281,7 +281,7 @@ class SessionStore:
             ev_type = str(r["type"])
             if isinstance(data, dict) and ev_type.startswith("tool.") and "raw_input" in data:
                 data.pop("raw_input", None)
-            eng: EngineId = r["engine"] if r["engine"] in ("antigravity", "hermes", "harness") else "antigravity"
+            eng: EngineId = r["engine"] if r["engine"] in ("antigravity", "hermes", "harness", "hq") else "antigravity"
             events.append(
                 StreamEvent(
                     seq=int(r["seq"]),

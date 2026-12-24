@@ -177,8 +177,8 @@ def test_supervisor_http_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert r.status_code == 200
         data = r.json()
         assert data["ok"] is True
-        assert len(data["engines"]) == 3
-        assert {e["id"] for e in data["engines"]} == {"antigravity", "hermes", "harness"}
+        assert len(data["engines"]) == 4
+        assert {e["id"] for e in data["engines"]} == {"antigravity", "hermes", "harness", "hq"}
 
         r_cfg = client.put(
             "/v1/supervisor/config",
@@ -191,3 +191,66 @@ def test_supervisor_http_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         r_log = client.get("/v1/supervisor/logs?source=gateway&tail=20", headers=headers)
         assert r_log.status_code == 200
         assert "line2" in r_log.json()["lines"]
+
+
+@pytest.mark.asyncio
+async def test_supervisor_hermes_uses_headless_acp_when_api_server_disabled(tmp_path: Path):
+    from agent_gateway.config import _find_hermes_acp_cmd_and_env
+
+    # Fake Hermes embedded runtime layout (simulates Windows broken uv trampoline / junction bypass)
+    h_home = tmp_path / "hermes"
+    agent_dir = h_home / "hermes-agent"
+    (agent_dir / "acp_adapter").mkdir(parents=True)
+    site_pkgs = agent_dir / "venv" / ("Lib" if __import__("sys").platform == "win32" else "lib/python3.11") / "site-packages"
+    site_pkgs.mkdir(parents=True)
+    py_dir = agent_dir / ".hermes-runtime" / "python" / "cpython-3.11.16-test"
+    py_bin = py_dir / ("python.exe" if __import__("sys").platform == "win32" else "bin/python3")
+    py_bin.parent.mkdir(parents=True)
+    py_bin.write_text("", encoding="utf-8")
+
+    cmd, env = _find_hermes_acp_cmd_and_env(hermes_home=h_home)
+    assert cmd == [str(py_bin), "-m", "acp_adapter.entry"]
+    assert "--accept-hooks" not in cmd
+    assert env["HERMES_HOME"] == str(h_home)
+    assert str(agent_dir) in env["PYTHONPATH"]
+
+    cfg = GatewayConfig(
+        api_token="sup-hermes-acp",
+        state_dir=tmp_path / "state",
+        hermes_home=h_home,
+        workspace_roots=[tmp_path],
+        antigravity_home=tmp_path / ".gemini" / "antigravity",
+        agy_bin="",
+        harness_cmd=[],
+        hermes_acp_cmd=cmd,
+        hermes_acp_env=env,
+    )
+    rt = GatewayRuntime(cfg)
+    try:
+        fake_hermes_acp = _FakeAcpClient()
+        assert rt.hermes._acp_fallback is not None
+        rt.hermes._acp_fallback._client = fake_hermes_acp  # type: ignore[assignment]
+
+        async def _probe_false() -> bool:
+            return False
+
+        sup = HeadlessAgentSupervisor(
+            rt,
+            probe_hermes_fn=_probe_false,
+            enable_background_loop=False,
+        )
+        sup._hermes_bin = "/fake/hermes"
+
+        await sup.reconcile_once()
+        assert fake_hermes_acp.is_running is True
+        st = await sup.get_engine_status("hermes")
+        assert st["running"] is True
+        assert st["mode"] == "managed_headless"
+        assert st["pid"] == 51515
+
+        st_stop = await sup.stop_engine("hermes")
+        assert st_stop["running"] is False
+        assert fake_hermes_acp.close_calls == 1
+        await sup.shutdown()
+    finally:
+        await rt.shutdown()

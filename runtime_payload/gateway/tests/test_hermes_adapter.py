@@ -195,7 +195,7 @@ async def test_hermes_adapter_falls_back_to_acp_when_http_port_8642_offline(tmp_
         hermes_base_url="http://127.0.0.1:8642",
         hermes_api_key="",
         hermes_home=tmp_path,
-        hermes_acp_cmd=["hermes-acp", "--accept-hooks"],
+        hermes_acp_cmd=["hermes-acp"],
     )
     bus = SessionStreamBus()
     client = httpx.AsyncClient(transport=httpx.MockTransport(offline_handler))
@@ -237,4 +237,75 @@ async def test_hermes_adapter_falls_back_to_acp_when_http_port_8642_offline(tmp_
     finally:
         await adapter.shutdown()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_acp_resume_remapped_session_id_and_missing_session_auto_recovery(tmp_path: Path):
+    import asyncio
+    from agent_gateway.acp_client import AcpAdapterBase, AcpError
+
+    bus = SessionStreamBus()
+    adapter = AcpAdapterBase(["fake-acp"], bus)
+    adapter.engine_id = "hermes"
+    adapter.engine_name = "Hermes Agent"
+    calls: list[tuple[str, dict]] = []
+
+    class _FakeClient:
+        is_running = True
+
+        async def ensure_started(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def request(self, method: str, params: dict, timeout: float = 10.0):
+            calls.append((method, dict(params)))
+            if method == "session/resume":
+                # Simulate hermes-acp creating a brand new session ID when old ID is not in RAM
+                return {"sessionId": "acp_new_51f2"}
+            if method == "session/prompt":
+                sid = params["sessionId"]
+                if sid != "acp_new_51f2":
+                    raise AcpError(f"prompt: session {sid} not found")
+                await adapter._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Tiếp tục thành công!"},
+                        },
+                    },
+                )
+                return {"stopReason": "end_turn"}
+            return {}
+
+    adapter._client = _FakeClient()  # type: ignore[assignment]
+    async def _seed(sid: str) -> str:
+        return "[Ngữ cảnh trước đó: Mở dự án trade-auto]"
+    adapter._build_context_seed = _seed  # type: ignore[method-assign]
+
+    run_id = await adapter.start_prompt("20261223_223342_28cd1b", "Làm tiếp bước 2", cwd=str(tmp_path))
+    assert run_id.startswith("acp_")
+    task = adapter._active_tasks.get("20261223_223342_28cd1b")
+    assert task is not None
+    await asyncio.wait_for(task, timeout=5.0)
+
+    # Must send session/prompt to the REMAPPED actual sessionId (acp_new_51f2) with seeded context!
+    prompt_calls = [p for m, p in calls if m == "session/prompt"]
+    assert len(prompt_calls) == 1
+    assert prompt_calls[0]["sessionId"] == "acp_new_51f2"
+    assert "trade-auto" in prompt_calls[0]["prompt"][0]["text"]
+    assert adapter._session_aliases["20261223_223342_28cd1b"] == "acp_new_51f2"
+
+    # Follow-up turn must also reuse acp_new_51f2 cleanly without "session not found"
+    await adapter.start_prompt("20261223_223342_28cd1b", "Bước 3", cwd=str(tmp_path))
+    task2 = adapter._active_tasks.get("20261223_223342_28cd1b")
+    assert task2 is not None
+    await asyncio.wait_for(task2, timeout=5.0)
+    prompt_calls2 = [p for m, p in calls if m == "session/prompt"]
+    assert len(prompt_calls2) == 2
+    assert prompt_calls2[1]["sessionId"] == "acp_new_51f2"
+
 

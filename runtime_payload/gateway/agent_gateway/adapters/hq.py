@@ -1,0 +1,747 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from ..acp_client import AcpAdapterBase
+from ..config import GatewayConfig, _parse_env_file
+from ..models import EngineQuotaSummary, EngineStatus, ModelOption, QuotaBucket, QuotaGroup
+
+DEFAULT_SYSTEM_PROMPT = (
+    "Bạn là HQ Agent — trợ lý AI kỹ thuật tự trị chạy bằng Rust thuần trong hệ sinh thái HQ AI Studio.\n"
+    "Bạn có đầy đủ công cụ đọc/ghi/chỉnh sửa file, tìm kiếm codebase, chạy lệnh terminal, truy xuất web, bộ nhớ dài hạn và MCP.\n"
+    "Nguyên tắc làm việc:\n"
+    "1. Luôn kiểm tra thực tế bằng công cụ trước khi kết luận; không bịa đặt nội dung file hoặc kết quả lệnh.\n"
+    "2. Thực hiện chỉnh sửa chính xác (surgical edits), bảo toàn logic hiện hữu.\n"
+    "3. Sau khi chạy xong công cụ, luôn viết báo cáo kết quả rõ ràng, ngắn gọn và chính xác cho người dùng."
+)
+
+PROVIDER_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "custom-openai",
+        "name": "Custom OpenAI / Proxy",
+        "kind": "openai_compat",
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4.1-mini",
+        "models": ["gpt-4.1-mini", "gpt-4.1"],
+    },
+    {
+        "id": "deepseek",
+        "name": "DeepSeek API",
+        "kind": "openai_compat",
+        "base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-chat",
+        "models": ["deepseek-chat", "deepseek-reasoner"],
+    },
+    {
+        "id": "openrouter",
+        "name": "OpenRouter",
+        "kind": "openai_compat",
+        "base_url": "https://openrouter.ai/api/v1",
+        "default_model": "anthropic/claude-sonnet-4",
+        "models": ["anthropic/claude-sonnet-4", "openai/gpt-4.1", "google/gemini-2.5-pro"],
+    },
+    {
+        "id": "anthropic",
+        "name": "Anthropic Claude",
+        "kind": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "default_model": "claude-sonnet-4-20250514",
+        "models": ["claude-sonnet-4-20250514", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"],
+    },
+    {
+        "id": "gemini",
+        "name": "Google Gemini API",
+        "kind": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "default_model": "gemini-2.5-pro",
+        "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+    },
+    {
+        "id": "ollama",
+        "name": "Ollama Local",
+        "kind": "openai_compat",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "default_model": "qwen2.5-coder:14b",
+        "models": ["qwen2.5-coder:14b", "llama3.3"],
+    },
+    {
+        "id": "lmstudio",
+        "name": "LM Studio Local",
+        "kind": "openai_compat",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "default_model": "local-model",
+        "models": ["local-model"],
+    },
+]
+
+
+def _mask_secret(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "•" * len(s)
+    return f"{s[:4]}••••{s[-4:]}"
+
+
+def _slug_id(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", (raw or "").strip().lower()).strip("-")
+    return cleaned[:40] or "provider"
+
+
+def _default_hq_config() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "active_provider_id": "openai-custom",
+        "active_model": "openai-custom::gpt-4.1-mini",
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "max_turns": 40,
+        "temperature": 0.2,
+        "max_tokens": 8192,
+        "compact_threshold_chars": 120000,
+        "load_workspace_skills": True,
+        "providers": [
+            {
+                "id": "openai-custom",
+                "name": "Custom OpenAI / Proxy",
+                "kind": "openai_compat",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": os.environ.get("OPENAI_API_KEY", ""),
+                "default_model": "gpt-4.1-mini",
+                "models": ["gpt-4.1-mini", "gpt-4.1"],
+                "headers": {},
+                "enabled": True,
+            },
+            {
+                "id": "deepseek",
+                "name": "DeepSeek API",
+                "kind": "openai_compat",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key": os.environ.get("DEEPSEEK_API_KEY", ""),
+                "default_model": "deepseek-chat",
+                "models": ["deepseek-chat", "deepseek-reasoner"],
+                "headers": {},
+                "enabled": False,
+            },
+            {
+                "id": "ollama",
+                "name": "Ollama Local",
+                "kind": "openai_compat",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "api_key": "ollama",
+                "default_model": "qwen2.5-coder:14b",
+                "models": ["qwen2.5-coder:14b"],
+                "headers": {},
+                "enabled": False,
+            },
+        ],
+        "mcp_servers": [],
+    }
+
+
+class HqAgentAdapter(AcpAdapterBase):
+    """Adapter for HQ Agent (pure-Rust native ACP v1 autonomous agent + Custom API & MCP)."""
+
+    engine_id = "hq"
+    engine_name = "HQ Agent"
+    engine_subtitle = "Rust Native ACP · Custom API & MCP"
+
+    def __init__(self, config: GatewayConfig, bus: Any) -> None:
+        env_overrides = {
+            "AGENT_COMMAND_STATE_DIR": str(config.state_dir),
+            "HQ_AGENT_CONFIG": str(config.state_dir / "hq_agent.json"),
+            "HQ_AGENT_DB": str(config.state_dir / "hq_agent.db"),
+        }
+        super().__init__(
+            config.hq_agent_cmd,
+            bus,
+            auth_method_id=None,
+            env_overrides=env_overrides,
+            approval_decider=config.should_auto_approve,
+        )
+        self._config = config
+        self._config_path = config.state_dir / "hq_agent.json"
+        self._db_path = config.state_dir / "hq_agent.db"
+
+    def _load_raw_config_sync(self) -> dict[str, Any]:
+        if self._config_path.is_file():
+            try:
+                data = json.loads(self._config_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        cfg = _default_hq_config()
+        try:
+            self._config.state_dir.mkdir(parents=True, exist_ok=True)
+            self._config_path.write_text(
+                json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        return cfg
+
+    def _save_raw_config_sync(self, cfg: dict[str, Any]) -> None:
+        self._config.state_dir.mkdir(parents=True, exist_ok=True)
+        self._config_path.write_text(
+            json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    def _extract_models_from_config(self, cfg: dict[str, Any]) -> list[ModelOption]:
+        models: list[ModelOption] = []
+        active_pid = str(cfg.get("active_provider_id") or "")
+        for p in cfg.get("providers") or []:
+            if not isinstance(p, dict):
+                continue
+            pid = str(p.get("id") or "").strip()
+            pname = str(p.get("name") or pid or "Custom API").strip()
+            enabled = bool(p.get("enabled", True))
+            if not pid or (not enabled and pid != active_pid):
+                continue
+            seen: list[str] = []
+            def_m = str(p.get("default_model") or "").strip()
+            if def_m:
+                seen.append(def_m)
+            for m in p.get("models") or []:
+                ms = str(m or "").strip()
+                if ms and ms not in seen:
+                    seen.append(ms)
+            for m in seen:
+                models.append(
+                    ModelOption(
+                        id=f"{pid}::{m}",
+                        name=m,
+                        group=pname,
+                        description=str(p.get("base_url") or ""),
+                    )
+                )
+        return models
+
+    def get_public_config(self) -> dict[str, Any]:
+        cfg = self._load_raw_config_sync()
+        public_providers: list[dict[str, Any]] = []
+        for p in cfg.get("providers") or []:
+            if not isinstance(p, dict):
+                continue
+            raw_key = str(p.get("api_key") or "")
+            public_providers.append(
+                {
+                    "id": str(p.get("id") or ""),
+                    "name": str(p.get("name") or ""),
+                    "kind": str(p.get("kind") or "openai_compat"),
+                    "base_url": str(p.get("base_url") or ""),
+                    "has_api_key": bool(raw_key.strip()),
+                    "api_key_masked": _mask_secret(raw_key),
+                    "default_model": str(p.get("default_model") or ""),
+                    "models": [str(m) for m in (p.get("models") or []) if str(m).strip()],
+                    "headers": {
+                        str(k): str(v)
+                        for k, v in (p.get("headers") or {}).items()
+                        if str(k).strip()
+                    },
+                    "enabled": bool(p.get("enabled", True)),
+                }
+            )
+        return {
+            "ok": True,
+            "binary_installed": self.is_configured,
+            "binary_path": " ".join(self._command),
+            "config_path": str(self._config_path),
+            "active_provider_id": str(cfg.get("active_provider_id") or ""),
+            "active_model": str(cfg.get("active_model") or ""),
+            "system_prompt": str(cfg.get("system_prompt") or DEFAULT_SYSTEM_PROMPT),
+            "max_turns": int(cfg.get("max_turns") or 40),
+            "temperature": cfg.get("temperature", 0.2),
+            "max_tokens": cfg.get("max_tokens", 8192),
+            "compact_threshold_chars": int(cfg.get("compact_threshold_chars") or 120000),
+            "load_workspace_skills": bool(cfg.get("load_workspace_skills", True)),
+            "providers": public_providers,
+            "mcp_servers": cfg.get("mcp_servers") or [],
+            "presets": PROVIDER_PRESETS,
+        }
+
+    def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        current = self._load_raw_config_sync()
+        existing_keys: dict[str, str] = {}
+        for p in current.get("providers") or []:
+            if isinstance(p, dict) and p.get("id"):
+                existing_keys[str(p["id"])] = str(p.get("api_key") or "")
+
+        if "providers" in payload and isinstance(payload["providers"], list):
+            normalized_providers: list[dict[str, Any]] = []
+            used_ids: set[str] = set()
+            for idx, item in enumerate(payload["providers"]):
+                if not isinstance(item, dict):
+                    continue
+                raw_id = str(item.get("id") or item.get("name") or f"provider-{idx + 1}")
+                pid = _slug_id(raw_id)
+                base_pid = pid
+                suffix = 2
+                while pid in used_ids:
+                    pid = f"{base_pid}-{suffix}"
+                    suffix += 1
+                used_ids.add(pid)
+
+                kind = str(item.get("kind") or "openai_compat").strip().lower()
+                if kind not in ("openai_compat", "anthropic", "gemini"):
+                    kind = "openai_compat"
+
+                incoming_key = item.get("api_key")
+                clear_key = bool(item.get("clear_api_key", False))
+                if clear_key:
+                    final_key = ""
+                elif isinstance(incoming_key, str) and incoming_key.strip() and "•" not in incoming_key:
+                    final_key = incoming_key.strip()
+                else:
+                    final_key = existing_keys.get(pid, "")
+
+                models_clean: list[str] = []
+                for m in item.get("models") or []:
+                    ms = str(m or "").strip()
+                    if ms and ms not in models_clean:
+                        models_clean.append(ms)
+                def_model = str(item.get("default_model") or "").strip()
+                if not def_model and models_clean:
+                    def_model = models_clean[0]
+                elif def_model and def_model not in models_clean:
+                    models_clean.insert(0, def_model)
+
+                headers_clean: dict[str, str] = {}
+                if isinstance(item.get("headers"), dict):
+                    for hk, hv in item["headers"].items():
+                        ks = str(hk or "").strip()
+                        if ks:
+                            headers_clean[ks] = str(hv or "").strip()
+
+                normalized_providers.append(
+                    {
+                        "id": pid,
+                        "name": str(item.get("name") or pid).strip()[:80],
+                        "kind": kind,
+                        "base_url": str(item.get("base_url") or "").strip().rstrip("/"),
+                        "api_key": final_key,
+                        "default_model": def_model,
+                        "models": models_clean,
+                        "headers": headers_clean,
+                        "enabled": bool(item.get("enabled", True)),
+                    }
+                )
+            current["providers"] = normalized_providers
+
+        if "active_provider_id" in payload and payload["active_provider_id"] is not None:
+            current["active_provider_id"] = str(payload["active_provider_id"]).strip()
+        if "active_model" in payload and payload["active_model"] is not None:
+            current["active_model"] = str(payload["active_model"]).strip()
+        if "system_prompt" in payload and payload["system_prompt"] is not None:
+            sp = str(payload["system_prompt"]).strip()
+            current["system_prompt"] = sp or DEFAULT_SYSTEM_PROMPT
+        if "max_turns" in payload and payload["max_turns"] is not None:
+            current["max_turns"] = max(1, min(150, int(payload["max_turns"])))
+        if "temperature" in payload:
+            val = payload["temperature"]
+            current["temperature"] = None if val is None else max(0.0, min(2.0, float(val)))
+        if "max_tokens" in payload:
+            val = payload["max_tokens"]
+            current["max_tokens"] = None if val is None else max(256, min(128000, int(val)))
+        if "load_workspace_skills" in payload and payload["load_workspace_skills"] is not None:
+            current["load_workspace_skills"] = bool(payload["load_workspace_skills"])
+        if "mcp_servers" in payload and isinstance(payload["mcp_servers"], list):
+            clean_mcps: list[dict[str, Any]] = []
+            for idx, m in enumerate(payload["mcp_servers"]):
+                if not isinstance(m, dict):
+                    continue
+                mid = _slug_id(str(m.get("id") or m.get("name") or f"mcp-{idx + 1}"))
+                clean_mcps.append(
+                    {
+                        "id": mid,
+                        "name": str(m.get("name") or mid).strip()[:60],
+                        "transport": str(m.get("transport") or "stdio").strip().lower(),
+                        "command": str(m.get("command") or "").strip(),
+                        "args": [str(a) for a in (m.get("args") or []) if str(a).strip()],
+                        "env": {str(k): str(v) for k, v in (m.get("env") or {}).items() if str(k).strip()},
+                        "url": str(m.get("url") or "").strip(),
+                        "headers": {str(k): str(v) for k, v in (m.get("headers") or {}).items() if str(k).strip()},
+                        "enabled": bool(m.get("enabled", True)),
+                    }
+                )
+            current["mcp_servers"] = clean_mcps
+
+        # Ensure active_provider_id and active_model stay valid
+        providers = current.get("providers") or []
+        if providers:
+            ids = {str(p.get("id") or "") for p in providers}
+            if current.get("active_provider_id") not in ids:
+                first_en = next((p for p in providers if p.get("enabled", True)), providers[0])
+                current["active_provider_id"] = str(first_en.get("id") or "")
+            if not current.get("active_model") or "::" not in str(current.get("active_model")):
+                ap = next((p for p in providers if p.get("id") == current["active_provider_id"]), providers[0])
+                dm = str(ap.get("default_model") or (ap.get("models") or ["gpt-4.1-mini"])[0])
+                current["active_model"] = f"{ap['id']}::{dm}"
+
+        self._save_raw_config_sync(current)
+        return self.get_public_config()
+
+    def import_from_hermes(self) -> dict[str, Any]:
+        """Auto-imports custom OpenAI-compatible providers from ~/.hermes/config.yaml + .env if present."""
+        hermes_home = self._config.hermes_home
+        yaml_path = hermes_home / "config.yaml"
+        env_map = _parse_env_file(hermes_home / ".env")
+        imported: list[dict[str, Any]] = []
+
+        if yaml_path.is_file():
+            try:
+                import yaml  # type: ignore[import-untyped]
+
+                data = yaml.safe_load(yaml_path.read_text(encoding="utf-8", errors="replace")) or {}
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                for idx, cp in enumerate(data.get("custom_providers") or []):
+                    if not isinstance(cp, dict):
+                        continue
+                    burl = str(cp.get("base_url") or "").strip().rstrip("/")
+                    if not burl:
+                        continue
+                    name = str(cp.get("name") or f"Hermes Provider {idx + 1}").strip()
+                    key = str(cp.get("api_key") or "").strip()
+                    if not key:
+                        if "deepseek" in burl.lower() or "trungdung" in burl.lower():
+                            key = env_map.get("DEEPSEEK_API_KEY", "") or env_map.get("OPENAI_API_KEY", "")
+                        else:
+                            key = env_map.get("OPENAI_API_KEY", "") or env_map.get("OPENROUTER_API_KEY", "")
+                    def_m = str(cp.get("model") or "").strip()
+                    raw_models = cp.get("models")
+                    models: list[str] = []
+                    if isinstance(raw_models, dict):
+                        models = [str(k).strip() for k in raw_models.keys() if str(k).strip()]
+                    elif isinstance(raw_models, list):
+                        models = [str(m).strip() for m in raw_models if str(m).strip()]
+                    if def_m and def_m not in models:
+                        models.insert(0, def_m)
+                    if not def_m and models:
+                        def_m = models[0]
+                    imported.append(
+                        {
+                            "id": _slug_id(f"hermes-{name}"),
+                            "name": name,
+                            "kind": "openai_compat",
+                            "base_url": burl,
+                            "api_key": key,
+                            "default_model": def_m or "gpt-4.1-mini",
+                            "models": models or [def_m or "gpt-4.1-mini"],
+                            "headers": {},
+                            "enabled": True,
+                        }
+                    )
+
+        current = self._load_raw_config_sync()
+        existing_urls = {
+            str(p.get("base_url") or "").strip().rstrip("/").lower()
+            for p in (current.get("providers") or [])
+            if isinstance(p, dict)
+        }
+        added = 0
+        for item in imported:
+            if item["base_url"].lower() not in existing_urls:
+                current.setdefault("providers", []).insert(0, item)
+                existing_urls.add(item["base_url"].lower())
+                added += 1
+        if added > 0 and imported:
+            first = imported[0]
+            current["active_provider_id"] = first["id"]
+            current["active_model"] = f"{first['id']}::{first['default_model']}"
+            self._save_raw_config_sync(current)
+        return {"ok": True, "imported_count": added, "config": self.get_public_config()}
+
+    def _resolve_provider_credentials(self, payload: dict[str, Any]) -> tuple[str, str, str, dict[str, str]]:
+        kind = str(payload.get("kind") or "openai_compat").strip().lower()
+        base_url = str(payload.get("base_url") or "").strip().rstrip("/")
+        raw_key = str(payload.get("api_key") or "").strip()
+        pid = str(payload.get("provider_id") or payload.get("id") or "").strip()
+        headers = {
+            str(k).strip(): str(v).strip()
+            for k, v in (payload.get("headers") or {}).items()
+            if str(k).strip()
+        }
+        if (not raw_key or "•" in raw_key) and pid:
+            cfg = self._load_raw_config_sync()
+            for p in cfg.get("providers") or []:
+                if isinstance(p, dict) and str(p.get("id") or "") == pid:
+                    raw_key = str(p.get("api_key") or "").strip()
+                    if not base_url:
+                        base_url = str(p.get("base_url") or "").strip().rstrip("/")
+                    if not headers and isinstance(p.get("headers"), dict):
+                        headers = {str(k): str(v) for k, v in p["headers"].items()}
+                    break
+        return kind, base_url, raw_key, headers
+
+    async def fetch_provider_models(self, payload: dict[str, Any]) -> dict[str, Any]:
+        kind, base_url, api_key, extra_headers = self._resolve_provider_credentials(payload)
+        if not base_url:
+            return {"ok": False, "models": [], "error": "Base URL không được để trống."}
+
+        t0 = time.monotonic()
+        headers = dict(extra_headers)
+        if kind == "anthropic":
+            url = base_url if base_url.endswith("/models") else (f"{base_url}/models" if base_url.endswith("/v1") else f"{base_url}/v1/models")
+            headers["anthropic-version"] = "2023-06-01"
+            if api_key:
+                headers["x-api-key"] = api_key
+        elif kind == "gemini":
+            url = f"{base_url}/models?key={api_key}"
+        else:
+            url = base_url if base_url.endswith("/models") else f"{base_url}/models"
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(18.0)) as client:
+                resp = await client.get(url, headers=headers)
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            if resp.status_code >= 400:
+                return {
+                    "ok": False,
+                    "status_code": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "models": [],
+                    "error": f"HTTP {resp.status_code}: {resp.text[:260]}",
+                }
+            data = resp.json()
+            models: list[str] = []
+            if kind == "gemini":
+                for item in data.get("models") or []:
+                    nm = str((item or {}).get("name") or "").removeprefix("models/").strip()
+                    if nm and nm not in models:
+                        models.append(nm)
+            else:
+                raw_list = data.get("data") if isinstance(data, dict) else None
+                if not isinstance(raw_list, list) and isinstance(data, dict):
+                    raw_list = data.get("models")
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        if isinstance(item, str) and item.strip():
+                            if item.strip() not in models:
+                                models.append(item.strip())
+                        elif isinstance(item, dict):
+                            mid = str(item.get("id") or item.get("name") or "").strip()
+                            if mid and mid not in models:
+                                models.append(mid)
+            models.sort()
+            return {
+                "ok": True,
+                "status_code": resp.status_code,
+                "latency_ms": latency_ms,
+                "models_count": len(models),
+                "models": models,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "models": [],
+                "error": str(exc)[:260],
+            }
+
+    async def test_provider(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self.fetch_provider_models(payload)
+
+    async def get_status(self) -> EngineStatus:
+        cfg = await asyncio.to_thread(self._load_raw_config_sync)
+        models = self._extract_models_from_config(cfg)
+        if not self.is_configured:
+            return EngineStatus(
+                id="hq",
+                name=self.engine_name,
+                subtitle=self.engine_subtitle,
+                available=False,
+                protocol="acp",
+                details="Chưa tìm thấy binary hq-agent trên máy này",
+                models=models,
+            )
+        active_pid = str(cfg.get("active_provider_id") or "")
+        active_prov = next(
+            (p for p in (cfg.get("providers") or []) if isinstance(p, dict) and p.get("id") == active_pid),
+            None,
+        )
+        prov_label = str(active_prov.get("name") or active_pid) if active_prov else "Custom API"
+        details = f"Rust ACP ready · {prov_label}"
+        if self._client.is_running:
+            info = self._client.server_info
+            details = f"{info.get('name', 'hq-agent')} v{info.get('version', '1.0.0')} · {prov_label}"
+        return EngineStatus(
+            id="hq",
+            name=self.engine_name,
+            subtitle=self.engine_subtitle,
+            available=True,
+            protocol="acp",
+            details=details,
+            models=models,
+        )
+
+    def _read_db_sessions_sync(self, cwd: str | None = None) -> list[dict[str, Any]]:
+        if not self._db_path.is_file():
+            return []
+        try:
+            conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                if cwd:
+                    rows = conn.execute(
+                        "SELECT session_id, title, cwd, model, updated_at FROM sessions WHERE cwd = ? ORDER BY updated_at DESC LIMIT 100",
+                        (cwd,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT session_id, title, cwd, model, updated_at FROM sessions ORDER BY updated_at DESC LIMIT 100"
+                    ).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return []
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            sid = str(r["session_id"] or "")
+            if not sid:
+                continue
+            running = sid in self._active_tasks and not self._active_tasks[sid].done()
+            out.append(
+                {
+                    "session_id": sid,
+                    "engine": "hq",
+                    "title": str(r["title"] or f"HQ Agent ({sid[:8]})"),
+                    "cwd": str(r["cwd"] or ""),
+                    "model": r["model"],
+                    "status": "running" if running else "idle",
+                    "updated_at": str(r["updated_at"] or ""),
+                }
+            )
+        return out
+
+    async def list_sessions(self, cwd: str | None = None, profile: str | None = None) -> list[dict[str, Any]]:
+        db_items = await asyncio.to_thread(self._read_db_sessions_sync, cwd)
+        if db_items or not self._client.is_running:
+            return db_items
+        try:
+            return await super().list_sessions(cwd=cwd)
+        except Exception:
+            return db_items
+
+    async def create_session(
+        self,
+        cwd: str,
+        *,
+        title: str | None = None,
+        profile: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        session_meta, live_models = await super().create_session(
+            cwd,
+            title=title,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        cfg = await asyncio.to_thread(self._load_raw_config_sync)
+        cfg_models = [m.model_dump() for m in self._extract_models_from_config(cfg)]
+        return {"session": session_meta, "models": live_models or cfg_models}
+
+    async def start_prompt(
+        self,
+        session_id: str,
+        prompt: str,
+        *,
+        cwd: str | None = None,
+        profile: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        run_id = await super().start_prompt(
+            session_id,
+            prompt,
+            cwd=cwd,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        return {"run_id": run_id, "session_id": session_id}
+
+    async def stop_session(self, session_id: str) -> bool:
+        await self.cancel_session(session_id)
+        return True
+
+    async def get_session_messages(self, session_id: str, profile: str | None = None) -> list[dict[str, Any]]:
+        def _read_sync() -> list[dict[str, Any]]:
+            if not self._db_path.is_file():
+                return []
+            try:
+                conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, timeout=2.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    rows = conn.execute(
+                        "SELECT role, content, thought, created_at FROM messages WHERE session_id = ? ORDER BY id ASC LIMIT 300",
+                        (session_id,),
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                return []
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                role = str(r["role"] or "")
+                content = str(r["content"] or "")
+                thought = r["thought"]
+                if role not in ("user", "assistant", "system", "tool"):
+                    continue
+                if role == "tool":
+                    continue
+                if role == "assistant" and not content.strip() and not thought:
+                    continue
+                out.append(
+                    {
+                        "role": role,
+                        "content": content,
+                        "thought": str(thought) if thought else None,
+                        "timestamp": str(r["created_at"] or ""),
+                    }
+                )
+            return out
+
+        return await asyncio.to_thread(_read_sync)
+
+    async def get_quota(self, session_id: str | None = None) -> EngineQuotaSummary:
+        cfg = await asyncio.to_thread(self._load_raw_config_sync)
+        providers = [p for p in (cfg.get("providers") or []) if isinstance(p, dict)]
+        enabled_provs = [p for p in providers if p.get("enabled", True)]
+        models = self._extract_models_from_config(cfg)
+        mcp_enabled = [m for m in (cfg.get("mcp_servers") or []) if isinstance(m, dict) and m.get("enabled", True)]
+        return EngineQuotaSummary(
+            engine="hq",
+            available=self.is_configured,
+            account_tier="Rust Native · Custom API",
+            groups=[
+                QuotaGroup(
+                    name="HQ Agent Runtime",
+                    description="Rust ACP v1 · Multi-Provider Custom API & MCP",
+                    buckets=[
+                        QuotaBucket(
+                            id="providers",
+                            name="Providers đang bật",
+                            window=f"{len(enabled_provs)}/{len(providers)}",
+                            remaining_fraction=1.0 if enabled_provs else 0.0,
+                            description=f"{len(models)} model · {len(mcp_enabled)} MCP server",
+                        )
+                    ],
+                )
+            ],
+        )

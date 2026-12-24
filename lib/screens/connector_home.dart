@@ -125,7 +125,7 @@ class _ConnectorHomeScreenState extends State<ConnectorHomeScreen> {
                                   ),
                                 ),
                                 Text(
-                                  'v$kConnectorAppVersion · 3-Agent Hub',
+                                  'v$kConnectorAppVersion · 4-Agent Hub',
                                   style: TextStyle(
                                     fontSize: 11.5,
                                     color: cs.onSurfaceVariant,
@@ -144,7 +144,7 @@ class _ConnectorHomeScreenState extends State<ConnectorHomeScreen> {
                         partial: c.gatewayOnline && !c.relayConnected,
                         label: c.gatewayOnline
                             ? (c.relayConnected
-                                ? 'Hub Online (${c.runningEngineCount}/3 Agent)'
+                                ? 'Hub Online (${c.runningEngineCount}/4 Agent)'
                                 : 'Gateway Cục bộ')
                             : 'Gateway đang tắt',
                       ),
@@ -158,8 +158,8 @@ class _ConnectorHomeScreenState extends State<ConnectorHomeScreen> {
                     ),
                     _NavItem(
                       icon: CupertinoIcons.layers_alt,
-                      label: '3 Agent chạy ngầm',
-                      badge: '${c.runningEngineCount}/3',
+                      label: '4 Agent chạy ngầm',
+                      badge: '${c.runningEngineCount}/4',
                       selected: _tabIndex == 1,
                       onTap: () => setState(() => _tabIndex = 1),
                     ),
@@ -183,7 +183,7 @@ class _ConnectorHomeScreenState extends State<ConnectorHomeScreen> {
                     Padding(
                       padding: const EdgeInsets.all(14),
                       child: Text(
-                        'Đóng cửa sổ sẽ thu gọn xuống khay hệ thống để 3 AI Agent tiếp tục chạy ngầm 24/7.',
+                        'Đóng cửa sổ sẽ thu gọn xuống khay hệ thống để 4 AI Agent tiếp tục chạy ngầm 24/7.',
                         style: TextStyle(
                           fontSize: 11.5,
                           height: 1.4,
@@ -679,6 +679,7 @@ class _ConnectorHomeScreenState extends State<ConnectorHomeScreen> {
           SegmentedButton<String>(
             segments: const [
               ButtonSegment(value: 'gateway', label: Text('Gateway Relay')),
+              ButtonSegment(value: 'hq', label: Text('HQ Agent')),
               ButtonSegment(value: 'antigravity', label: Text('Antigravity')),
               ButtonSegment(value: 'hermes', label: Text('Hermes')),
               ButtonSegment(value: 'harness', label: Text('Harness')),

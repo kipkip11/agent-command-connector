@@ -54,7 +54,7 @@ def test_auth_and_endpoints(tmp_path: Path):
     headers = {"Authorization": "Bearer secret-token-123"}
     res = client.get("/v1/engines", headers=headers)
     assert res.status_code == 200
-    assert len(res.json()["engines"]) == 3
+    assert len(res.json()["engines"]) == 4
 
     ws_res = client.get("/v1/workspaces", headers=headers)
     assert ws_res.status_code == 200
@@ -267,7 +267,7 @@ def test_sync_all_three_engines_and_history(tmp_path: Path):
     sync_res = client.post("/v1/sync", headers=hdr)
     assert sync_res.status_code == 200
     body = sync_res.json()
-    assert body["counts"] == {"antigravity": 1, "hermes": 1, "harness": 1}
+    assert body["counts"] == {"hq": 0, "antigravity": 1, "hermes": 1, "harness": 1}
 
     by_id = {s["session_id"]: s for s in body["sessions"]}
     assert by_id["agy-conv-1"]["cwd"] == str(project_dir.resolve())
@@ -452,7 +452,7 @@ def test_bootstrap_quota_reconnect_and_hermes_circuit_breaker(tmp_path: Path):
     assert boot.status_code == 200
     bdata = boot.json()
     assert bdata["ok"] is True
-    assert len(bdata["engines"]) == 3
+    assert len(bdata["engines"]) == 4
     assert any(q["engine"] == "antigravity" and q["account_email"] == "user@example.com" for q in bdata["quotas"])
 
     qres = client.get("/v1/quota", headers=hdr, params={"session_id": "dsh-tok"})

@@ -211,20 +211,96 @@ def _find_agy_binary(explicit: str) -> str:
     return ""
 
 
-def _find_hermes_acp_cmd(explicit_bin: str = "", hermes_home: Path | None = None) -> list[str]:
-    """Finds the official `hermes-acp` (or `hermes acp`) headless ACP stdio entrypoint across 3 OSes."""
+def _resolve_default_hermes_home() -> Path:
+    explicit = os.environ.get("HERMES_HOME", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    home = Path.home()
+    dot_hermes = home / ".hermes"
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+        win_hermes = local_app / "hermes"
+        if (win_hermes / "config.yaml").is_file() or (win_hermes / "hermes-agent").is_dir():
+            if not (dot_hermes / "config.yaml").is_file():
+                return win_hermes
+    return dot_hermes
+
+
+def _find_hermes_runtime_python(hermes_home: Path) -> tuple[list[str], dict[str, str]]:
+    """Resolve Hermes's real embedded CPython runtime directly so broken uv trampolines/junctions never crash."""
+    candidates_homes = [hermes_home]
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        win_h = local_app / "hermes"
+        if win_h not in candidates_homes:
+            candidates_homes.append(win_h)
+
+    for base in candidates_homes:
+        agent_dir = base / "hermes-agent"
+        venv_dir = agent_dir / "venv"
+        if not agent_dir.is_dir():
+            continue
+        site_pkgs = (
+            venv_dir / "Lib" / "site-packages"
+            if sys.platform == "win32"
+            else next((venv_dir / "lib").glob("python*/site-packages"), None)
+            if (venv_dir / "lib").is_dir()
+            else None
+        )
+        rt_root = agent_dir / ".hermes-runtime" / "python"
+        py_exe: Path | None = None
+        if rt_root.is_dir():
+            # Prefer real versioned cpython-* folders over potentially broken NTFS junctions
+            py_name = "python.exe" if sys.platform == "win32" else "bin/python3"
+            dirs = sorted(
+                (d for d in rt_root.iterdir() if d.is_dir() and not d.is_symlink()),
+                key=lambda p: p.name,
+                reverse=True,
+            )
+            for d in dirs:
+                cand = d / py_name
+                if cand.is_file():
+                    py_exe = cand
+                    break
+        if py_exe is not None and (agent_dir / "acp_adapter").is_dir():
+            py_paths = [str(agent_dir)]
+            if site_pkgs and site_pkgs.is_dir():
+                py_paths.insert(0, str(site_pkgs))
+            env = {
+                "HERMES_HOME": str(base),
+                "VIRTUAL_ENV": str(venv_dir),
+                "PYTHONPATH": os.pathsep.join(py_paths),
+                "PYTHONUNBUFFERED": "1",
+            }
+            return [str(py_exe), "-m", "acp_adapter.entry"], env
+    return [], {}
+
+
+def _find_hermes_acp_cmd_and_env(
+    explicit_bin: str = "",
+    hermes_home: Path | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Finds the official `hermes-acp` headless ACP stdio entrypoint (immune to broken uv trampolines on Windows)."""
+    home = Path.home()
+    h_home = (hermes_home or _resolve_default_hermes_home()).expanduser()
+    base_env = {"HERMES_HOME": str(h_home), "PYTHONUNBUFFERED": "1"}
+
     if explicit_bin:
         p = Path(explicit_bin).expanduser()
         if p.is_file():
             if "acp" in p.stem.lower():
-                return [str(p), "--accept-hooks"]
-            return [str(p), "acp", "--accept-hooks"]
+                return [str(p)], base_env
+            return [str(p), "acp"], base_env
         resolved = shutil.which(explicit_bin)
         if resolved:
-            return [resolved, "--accept-hooks"] if "acp" in Path(resolved).stem.lower() else [resolved, "acp", "--accept-hooks"]
+            return ([resolved] if "acp" in Path(resolved).stem.lower() else [resolved, "acp"]), base_env
 
-    home = Path.home()
-    h_home = (hermes_home or (home / ".hermes")).expanduser()
+    # On Windows (and whenever embedded .hermes-runtime CPython is present), invoke `python -m acp_adapter.entry`
+    # directly so broken uv trampoline shims / stale NTFS junctions never cause os error 2 crashes.
+    rt_cmd, rt_env = _find_hermes_runtime_python(h_home)
+    if rt_cmd:
+        return rt_cmd, rt_env
+
     acp_names = ("hermes-acp.exe", "hermes-acp.cmd", "hermes-acp") if sys.platform == "win32" else ("hermes-acp",)
     candidates: list[Path] = []
     for name in acp_names:
@@ -250,22 +326,26 @@ def _find_hermes_acp_cmd(explicit_bin: str = "", hermes_home: Path | None = None
 
     for cand in candidates:
         if cand.is_file():
-            return [str(cand), "--accept-hooks"]
+            return [str(cand)], base_env
 
     found_acp = shutil.which("hermes-acp")
     if found_acp:
-        return [found_acp, "--accept-hooks"]
+        return [found_acp], base_env
 
-    # Fallback to `hermes acp --accept-hooks`
     if sys.platform == "win32":
         local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
         win_hermes = local_app / "hermes" / "bin" / "hermes.exe"
         if win_hermes.is_file():
-            return [str(win_hermes), "acp", "--accept-hooks"]
+            return [str(win_hermes), "acp"], base_env
     found_h = shutil.which("hermes")
     if found_h:
-        return [found_h, "acp", "--accept-hooks"]
-    return []
+        return [found_h, "acp"], base_env
+    return [], {}
+
+
+def _find_hermes_acp_cmd(explicit_bin: str = "", hermes_home: Path | None = None) -> list[str]:
+    cmd, _ = _find_hermes_acp_cmd_and_env(explicit_bin=explicit_bin, hermes_home=hermes_home)
+    return cmd
 
 
 def _find_harness_cmd(explicit_bin: str, explicit_entry: str) -> list[str]:
@@ -337,6 +417,65 @@ def _find_harness_cmd(explicit_bin: str, explicit_entry: str) -> list[str]:
     return []
 
 
+def _find_hq_agent_cmd(explicit_bin: str = "", state_dir: Path | None = None) -> list[str]:
+    """Auto-discovers the pure-Rust `hq-agent` binary across macOS, Windows, and Ubuntu/Linux."""
+    if sys.platform == "win32":
+        exe_names: tuple[str, ...] = ("hq-agent.exe", "hq-agent-windows-x64.exe", "hq-agent")
+    elif sys.platform == "darwin":
+        exe_names = ("hq-agent", "hq-agent-macos-arm64")
+    else:
+        exe_names = ("hq-agent", "hq-agent-linux-x64")
+    if explicit_bin:
+        p = Path(explicit_bin).expanduser()
+        if p.is_file():
+            return [str(p), "--acp"]
+        resolved = shutil.which(explicit_bin)
+        if resolved:
+            return [resolved, "--acp"]
+
+    home = Path.home()
+    st_dir = (state_dir or (home / ".agent-command")).expanduser()
+    pkg_dir = Path(__file__).resolve().parent.parent.parent  # .../gateway
+    candidates: list[Path] = []
+    for name in exe_names:
+        candidates.extend([
+            st_dir / "bin" / name,
+            home / ".agent-command" / "bin" / name,
+            pkg_dir / "bin" / name,
+            pkg_dir.parent / "bin" / name,
+            home / ".local" / "bin" / name,
+            home / ".cargo" / "bin" / name,
+            home / "Development" / "hq_agent" / "target" / "release" / name,
+        ])
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+        program_files = Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+        candidates.extend([
+            local_app / "Programs" / "HQ Node Link" / "runtime_payload" / "bin" / "hq-agent.exe",
+            program_files / "HQ Node Link" / "runtime_payload" / "bin" / "hq-agent.exe",
+        ])
+    elif sys.platform == "darwin":
+        candidates.extend([
+            Path("/Applications/HQ Node Link.app/Contents/Resources/runtime_payload/bin/hq-agent"),
+            Path("/opt/homebrew/bin/hq-agent"),
+            Path("/usr/local/bin/hq-agent"),
+        ])
+    else:
+        candidates.extend([
+            Path("/usr/local/bin/hq-agent"),
+            Path("/opt/hq-node-link/runtime_payload/bin/hq-agent"),
+        ])
+
+    for cand in candidates:
+        if cand.is_file():
+            return [str(cand), "--acp"]
+
+    found = shutil.which("hq-agent")
+    if found:
+        return [found, "--acp"]
+    return []
+
+
 def _default_workspace_roots() -> list[Path]:
     home = Path.home()
     candidates = [
@@ -384,6 +523,8 @@ class GatewayConfig:
     agy_bin: str = ""
     harness_cmd: list[str] = field(default_factory=list)
     hermes_acp_cmd: list[str] = field(default_factory=list)
+    hermes_acp_env: dict[str, str] = field(default_factory=dict)
+    hq_agent_cmd: list[str] = field(default_factory=list)
     public_tunnel_url: str = ""
     relay_hub_url: str = ""
     relay_hub_token: str = ""
@@ -415,7 +556,7 @@ class GatewayConfig:
     def from_env(cls) -> "GatewayConfig":
         state_dir = Path(os.environ.get("AGENT_COMMAND_STATE_DIR", str(Path.home() / ".agent-command"))).expanduser()
         state_env = _parse_env_file(state_dir / "gateway.env")
-        hermes_home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
+        hermes_home = _resolve_default_hermes_home()
         antigravity_home = Path(
             os.environ.get("ANTIGRAVITY_HOME", str(Path.home() / ".gemini" / "antigravity"))
         ).expanduser()
@@ -441,7 +582,8 @@ class GatewayConfig:
 
         agy_bin = _find_agy_binary(pick("AGY_BIN", ""))
         harness_cmd = _find_harness_cmd(pick("HARNESS_BIN", ""), pick("HARNESS_ENTRY", ""))
-        hermes_acp_cmd = _find_hermes_acp_cmd(pick("HERMES_ACP_BIN", ""), hermes_home=hermes_home)
+        hermes_acp_cmd, hermes_acp_env = _find_hermes_acp_cmd_and_env(pick("HERMES_ACP_BIN", ""), hermes_home=hermes_home)
+        hq_agent_cmd = _find_hq_agent_cmd(pick("HQ_AGENT_BIN", ""), state_dir=state_dir)
         api_token = ensure_gateway_token(state_dir)
         relay_hub_url = pick("RELAY_HUB_URL", "").rstrip("/")
         relay_hub_token = pick("RELAY_HUB_TOKEN", api_token)
@@ -474,6 +616,8 @@ class GatewayConfig:
             agy_bin=agy_bin,
             harness_cmd=harness_cmd,
             hermes_acp_cmd=hermes_acp_cmd,
+            hermes_acp_env=hermes_acp_env,
+            hq_agent_cmd=hq_agent_cmd,
             public_tunnel_url=pick("PUBLIC_TUNNEL_URL", "").rstrip("/"),
             relay_hub_url=relay_hub_url,
             relay_hub_token=relay_hub_token,

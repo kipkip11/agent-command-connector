@@ -7,7 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
-const String kConnectorAppVersion = '2.5.2';
+const String kConnectorAppVersion = '2.6.0';
 const String kDefaultHubUrl = 'https://agent.hoangquoc.click';
 
 class SupervisedEngineInfo {
@@ -184,6 +184,16 @@ class ConnectorController extends ChangeNotifier {
   // Engines
   List<SupervisedEngineInfo> _engines = const [
     SupervisedEngineInfo(
+      id: 'hq',
+      name: 'HQ Agent (Rust ACP)',
+      installed: false,
+      running: false,
+      mode: 'stopped',
+      binaryPath: '',
+      autoStart: true,
+      details: 'Đang kiểm tra trạng thái…',
+    ),
+    SupervisedEngineInfo(
       id: 'antigravity',
       name: 'Antigravity IDE (ACP)',
       installed: false,
@@ -195,7 +205,7 @@ class ConnectorController extends ChangeNotifier {
     ),
     SupervisedEngineInfo(
       id: 'hermes',
-      name: 'Hermes Agent (API Server)',
+      name: 'Hermes Agent (ACP / API)',
       installed: false,
       running: false,
       mode: 'stopped',
@@ -658,6 +668,34 @@ class ConnectorController extends ChangeNotifier {
     if (verSrc.existsSync()) {
       await verSrc
           .copy('${runtimeDir.path}${Platform.pathSeparator}VERSION');
+    }
+    // Sync bundled pure-Rust hq-agent binary into ~/.agent-command/bin/
+    final hqDstName = Platform.isWindows ? 'hq-agent.exe' : 'hq-agent';
+    final hqCandidates = Platform.isWindows
+        ? ['hq-agent.exe', 'hq-agent-windows-x64.exe']
+        : (Platform.isMacOS
+            ? ['hq-agent-macos-arm64', 'hq-agent']
+            : ['hq-agent-linux-x64', 'hq-agent']);
+    File? hqSrc;
+    for (final cand in hqCandidates) {
+      final f = File(
+          '${payload.path}${Platform.pathSeparator}bin${Platform.pathSeparator}$cand');
+      if (f.existsSync()) {
+        hqSrc = f;
+        break;
+      }
+    }
+    if (hqSrc != null) {
+      final dstBinDir = Directory(
+          '${GatewayEnvStore.stateDir.path}${Platform.pathSeparator}bin');
+      await dstBinDir.create(recursive: true);
+      final hqDst = File('${dstBinDir.path}${Platform.pathSeparator}$hqDstName');
+      try {
+        await hqSrc.copy(hqDst.path);
+        if (!Platform.isWindows) {
+          await Process.run('chmod', ['+x', hqDst.path]);
+        }
+      } catch (_) {}
     }
   }
 

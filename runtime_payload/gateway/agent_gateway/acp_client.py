@@ -413,6 +413,7 @@ class AcpAdapterBase:
         bus: Any,
         *,
         auth_method_id: str | None = None,
+        env_overrides: dict[str, str] | None = None,
         approval_decider: Callable[[str, str], bool] | None = None,
     ) -> None:
         self._command = command
@@ -421,6 +422,7 @@ class AcpAdapterBase:
         self._client = AcpClient(
             command,
             auth_method_id=auth_method_id,
+            env_overrides=env_overrides,
             on_notification=self._on_notification,
             on_permission_request=self._on_permission_request,
         )
@@ -681,32 +683,74 @@ class AcpAdapterBase:
     async def resume_session(self, session_id: str, cwd: str) -> dict[str, Any]:
         await self._client.ensure_started()
         res = await self._client.request("session/resume", {"sessionId": session_id, "cwd": cwd, "mcpServers": []}, timeout=8.0)
+        actual_sid = str((res or {}).get("sessionId") or session_id)
+        bridged = bool(actual_sid and actual_sid != session_id)
+        if bridged:
+            self._session_aliases[session_id] = actual_sid
+            self._reverse_aliases[actual_sid] = session_id
         meta = {
-            "session_id": session_id,
+            "session_id": actual_sid,
             "engine": self.engine_id,
             "title": (self._sessions.get(session_id) or {}).get("title") or f"{self.engine_name} Session",
             "cwd": cwd,
             "status": "idle",
         }
-        self._sessions[session_id] = meta
-        return {"session": meta, "models": self._extract_models(res or {})}
+        self._sessions[actual_sid] = meta
+        return {
+            "session": meta,
+            "models": self._extract_models(res or {}),
+            "actual_session_id": actual_sid,
+            "bridged": bridged,
+        }
 
     async def load_session(self, session_id: str, cwd: str) -> dict[str, Any]:
         await self._client.ensure_started()
         res = await self._client.request("session/load", {"sessionId": session_id, "cwd": cwd, "mcpServers": []}, timeout=8.0)
+        actual_sid = str((res or {}).get("sessionId") or session_id)
+        bridged = bool(actual_sid and actual_sid != session_id)
+        if bridged:
+            self._session_aliases[session_id] = actual_sid
+            self._reverse_aliases[actual_sid] = session_id
         meta = {
-            "session_id": session_id,
+            "session_id": actual_sid,
             "engine": self.engine_id,
             "title": (self._sessions.get(session_id) or {}).get("title") or f"{self.engine_name} Session",
             "cwd": cwd,
             "status": "idle",
         }
-        self._sessions[session_id] = meta
-        return {"session": meta, "models": self._extract_models(res or {})}
+        self._sessions[actual_sid] = meta
+        return {
+            "session": meta,
+            "models": self._extract_models(res or {}),
+            "actual_session_id": actual_sid,
+            "bridged": bridged,
+        }
 
     async def _build_context_seed(self, session_id: str) -> str:
         """Subclasses override to supply compact historical turns when bridging an IDE/desktop session."""
         return ""
+
+    async def _bridge_to_fresh_session(
+        self,
+        session_id: str,
+        prompt: str,
+        *,
+        resume_cwd: str,
+        model: str | None,
+        reasoning_effort: str | None,
+    ) -> tuple[str, str]:
+        seed = await self._build_context_seed(session_id)
+        new_meta, _ = await AcpAdapterBase.create_session(
+            self,
+            resume_cwd,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        target_sid = str(new_meta["session_id"])
+        self._session_aliases[session_id] = target_sid
+        self._reverse_aliases[target_sid] = session_id
+        effective_prompt = f"{seed}\n\n[Yêu cầu tiếp theo từ người dùng:]\n{prompt}" if seed else prompt
+        return target_sid, effective_prompt
 
     async def _prepare_target_session(
         self,
@@ -723,28 +767,41 @@ class AcpAdapterBase:
 
         if target_sid not in self._sessions:
             resumed = False
+            bridged_on_resume = False
             try:
-                await self.resume_session(target_sid, resume_cwd)
+                r_res = await self.resume_session(target_sid, resume_cwd)
+                actual_sid = str(r_res.get("actual_session_id") or target_sid)
+                if actual_sid != target_sid:
+                    target_sid = actual_sid
+                    self._session_aliases[session_id] = target_sid
+                    self._reverse_aliases[target_sid] = session_id
+                    bridged_on_resume = True
                 resumed = True
             except AcpError:
                 try:
-                    await self.load_session(target_sid, resume_cwd)
+                    l_res = await self.load_session(target_sid, resume_cwd)
+                    actual_sid = str(l_res.get("actual_session_id") or target_sid)
+                    if actual_sid != target_sid:
+                        target_sid = actual_sid
+                        self._session_aliases[session_id] = target_sid
+                        self._reverse_aliases[target_sid] = session_id
+                        bridged_on_resume = True
                     resumed = True
                 except AcpError:
                     resumed = False
 
             if not resumed:
                 # Session belongs to Desktop IDE or another account's store: bridge cleanly onto a fresh ACP session.
-                seed = await self._build_context_seed(session_id)
-                new_meta, _ = await AcpAdapterBase.create_session(
-                    self,
-                    resume_cwd,
+                target_sid, effective_prompt = await self._bridge_to_fresh_session(
+                    session_id,
+                    prompt,
+                    resume_cwd=resume_cwd,
                     model=model,
                     reasoning_effort=reasoning_effort,
                 )
-                target_sid = str(new_meta["session_id"])
-                self._session_aliases[session_id] = target_sid
-                self._reverse_aliases[target_sid] = session_id
+            elif bridged_on_resume:
+                # ACP server created a new session because the old ID wasn't in RAM: seed prior context seamlessly.
+                seed = await self._build_context_seed(session_id)
                 if seed:
                     effective_prompt = f"{seed}\n\n[Yêu cầu tiếp theo từ người dùng:]\n{prompt}"
 
@@ -834,16 +891,56 @@ class AcpAdapterBase:
                 stop_reason = "end_turn"
                 usage: dict[str, Any] = {}
                 max_retries = max(0, int(self.max_empty_turn_retries))
+                recovered_missing_session = False
 
                 for attempt in range(max_retries + 1):
-                    res = await self._client.request(
-                        "session/prompt",
-                        {
-                            "sessionId": target_sid,
-                            "prompt": [{"type": "text", "text": current_prompt}],
-                        },
-                        timeout=0.0,
-                    )
+                    try:
+                        res = await self._client.request(
+                            "session/prompt",
+                            {
+                                "sessionId": target_sid,
+                                "prompt": [{"type": "text", "text": current_prompt}],
+                            },
+                            timeout=0.0,
+                        )
+                    except AcpError as prompt_exc:
+                        err_lower = str(prompt_exc).lower()
+                        is_missing_session = any(
+                            tok in err_lower
+                            for tok in ("not found", "no such session", "unknown session", "expired")
+                        )
+                        if is_missing_session and not recovered_missing_session:
+                            recovered_missing_session = True
+                            logger.warning(
+                                "ACP %s session %s (target=%s) missing on prompt; auto-bridging fresh session with context",
+                                self.engine_id,
+                                session_id,
+                                target_sid,
+                            )
+                            self._sessions.pop(target_sid, None)
+                            await self._bus.publish(
+                                session_id,
+                                self.engine_id,
+                                "status",
+                                {"status": "running", "run_id": run_id, "message": "Đang khôi phục mạch phiên làm việc…"},
+                            )
+                            target_sid, current_prompt = await self._bridge_to_fresh_session(
+                                session_id,
+                                prompt,
+                                resume_cwd=resume_cwd,
+                                model=model,
+                                reasoning_effort=reasoning_effort,
+                            )
+                            res = await self._client.request(
+                                "session/prompt",
+                                {
+                                    "sessionId": target_sid,
+                                    "prompt": [{"type": "text", "text": current_prompt}],
+                                },
+                                timeout=0.0,
+                            )
+                        else:
+                            raise
                     stop_reason = (res or {}).get("stopReason") or "end_turn"
                     usage = (
                         (res or {}).get("usage")

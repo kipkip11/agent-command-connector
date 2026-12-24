@@ -382,7 +382,7 @@ class GroupOrchestrator:
                 if isinstance(tools_map, dict):
                     card["tools"] = sorted(k for k, v in tools_map.items() if v)
             online_engs: list[str] = []
-            for eng_id in ("antigravity", "hermes", "harness"):
+            for eng_id in ("antigravity", "hermes", "harness", "hq"):
                 with suppress(Exception):
                     ad = self._rt.adapter_for(eng_id)
                     status_fn = getattr(ad, "status", None)
@@ -1061,7 +1061,7 @@ class GroupOrchestrator:
         *,
         on_progress: ProgressCallback | None = None,
     ) -> str:
-        eng = engine if engine in ("antigravity", "hermes", "harness") else "antigravity"
+        eng = engine if engine in ("antigravity", "hermes", "harness", "hq") else "antigravity"
         adapter = self._rt.adapter_for(eng)
         key = (room_id, "hub")
         sid = self._room_machine_sessions.get(key)
@@ -1160,7 +1160,7 @@ class GroupOrchestrator:
                     if isinstance(e, dict)
                 }
                 if avail_map and not avail_map.get(effective_engine, False):
-                    for pref in ("antigravity", "harness", "hermes"):
+                    for pref in ("hq", "antigravity", "harness", "hermes"):
                         if avail_map.get(pref, False):
                             effective_engine = pref
                             sid = None  # Don't reuse a session belonging to a different engine

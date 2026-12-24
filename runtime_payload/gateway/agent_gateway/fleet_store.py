@@ -729,7 +729,7 @@ class FleetStore:
         elif lead not in members:
             members.insert(0, lead)
         mode = dispatch_mode if dispatch_mode in ("lead_auto", "broadcast", "mention_only") else "lead_auto"
-        eng = engine if engine in ("antigravity", "hermes", "harness") else "antigravity"
+        eng = engine if engine in ("antigravity", "hermes", "harness", "hq") else "antigravity"
         rid = f"grp_{secrets.token_hex(6)}"
         now = _utc_now_iso()
         with self._lock:
@@ -790,7 +790,7 @@ class FleetStore:
         )
         next_eng = (
             engine
-            if engine in ("antigravity", "hermes", "harness")
+            if engine in ("antigravity", "hermes", "harness", "hq")
             else existing["engine"]
         )
         now = _utc_now_iso()

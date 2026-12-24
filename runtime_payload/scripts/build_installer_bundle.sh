@@ -12,8 +12,16 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 PKG_DIR="$STAGE/AgentCommand-Installer"
-mkdir -p "$PKG_DIR/gateway" "$PKG_DIR/scripts"
+mkdir -p "$PKG_DIR/gateway" "$PKG_DIR/scripts" "$PKG_DIR/bin"
 printf '%s\n' "$VERSION" > "$PKG_DIR/VERSION"
+
+# Bundle pure-Rust hq-agent binaries for macOS, Windows, and Ubuntu/Linux
+HQ_DIST="/Users/hoangquoc/Development/hq_agent/dist"
+if [ -d "$HQ_DIST" ]; then
+  [ -f "$HQ_DIST/hq-agent-macos-arm64" ] && cp "$HQ_DIST/hq-agent-macos-arm64" "$PKG_DIR/bin/hq-agent-macos-arm64" && chmod +x "$PKG_DIR/bin/hq-agent-macos-arm64"
+  [ -f "$HQ_DIST/hq-agent-windows-x64.exe" ] && cp "$HQ_DIST/hq-agent-windows-x64.exe" "$PKG_DIR/bin/hq-agent.exe"
+  [ -f "$HQ_DIST/hq-agent-linux-x64" ] && cp "$HQ_DIST/hq-agent-linux-x64" "$PKG_DIR/bin/hq-agent-linux-x64" && chmod +x "$PKG_DIR/bin/hq-agent-linux-x64"
+fi
 
 # Copy gateway cleanly without local venv/caches
 rsync -a \

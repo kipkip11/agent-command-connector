@@ -17,13 +17,13 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from .config import GatewayConfig, _find_agy_binary, _find_harness_cmd
+from .config import GatewayConfig, _find_agy_binary, _find_harness_cmd, _find_hq_agent_cmd
 
 logger = logging.getLogger("agent_gateway.supervisor")
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
-EngineKey = str  # "antigravity" | "hermes" | "harness"
-VALID_ENGINES: tuple[str, ...] = ("antigravity", "hermes", "harness")
+EngineKey = str  # "antigravity" | "hermes" | "harness" | "hq"
+VALID_ENGINES: tuple[str, ...] = ("antigravity", "hermes", "harness", "hq")
 
 
 def _now_iso() -> str:
@@ -119,11 +119,13 @@ class HeadlessAgentSupervisor:
             "antigravity": True,
             "hermes": True,
             "harness": True,
+            "hq": True,
         }
         self._overrides: dict[str, str] = {
             "agy_bin": "",
             "hermes_bin": "",
             "harness_entry": "",
+            "hq_agent_bin": "",
         }
         self._manually_stopped: set[str] = set()
         self._restart_timestamps: dict[str, deque[float]] = {
@@ -169,7 +171,7 @@ class HeadlessAgentSupervisor:
                     self._auto_start[eng] = bool(raw_auto[eng])
         raw_ov = data.get("overrides")
         if isinstance(raw_ov, dict):
-            for k in ("agy_bin", "hermes_bin", "harness_entry"):
+            for k in ("agy_bin", "hermes_bin", "harness_entry", "hq_agent_bin"):
                 if isinstance(raw_ov.get(k), str):
                     self._overrides[k] = raw_ov[k].strip()
 
@@ -203,6 +205,13 @@ class HeadlessAgentSupervisor:
                 self._config.harness_cmd = resolved_h
                 if hasattr(self._rt.harness, "_client"):
                     self._rt.harness._client.reconfigure(command=resolved_h)
+
+        if self._overrides.get("hq_agent_bin"):
+            resolved_hq = _find_hq_agent_cmd(self._overrides["hq_agent_bin"], state_dir=self._config.state_dir)
+            if resolved_hq:
+                self._config.hq_agent_cmd = resolved_hq
+                if hasattr(self._rt, "hq") and hasattr(self._rt.hq, "_client"):
+                    self._rt.hq._client.reconfigure(command=resolved_hq)
 
         self._hermes_bin = find_hermes_binary(
             self._overrides.get("hermes_bin", "") or os.environ.get("HERMES_BIN", ""),
@@ -239,6 +248,36 @@ class HeadlessAgentSupervisor:
 
     def _is_managed_hermes_alive(self) -> bool:
         return self._hermes_proc is not None and self._hermes_proc.poll() is None
+
+    def _has_hermes_acp(self) -> bool:
+        fb = getattr(self._rt.hermes, "_acp_fallback", None)
+        return bool(fb and getattr(fb, "is_configured", False))
+
+    def _is_hermes_acp_running(self) -> bool:
+        fb = getattr(self._rt.hermes, "_acp_fallback", None)
+        client = getattr(fb, "_client", None) if fb else None
+        return bool(client and getattr(client, "is_running", False))
+
+    def _hermes_api_server_enabled(self) -> bool:
+        from .config import _parse_env_file
+
+        env_path = self._config.hermes_home / ".env"
+        parsed = _parse_env_file(env_path) if env_path.is_file() else {}
+        val = (os.environ.get("API_SERVER_ENABLED") or parsed.get("API_SERVER_ENABLED") or "").strip().lower()
+        return val in ("1", "true", "yes", "on")
+
+    async def _start_hermes_acp_headless(self) -> bool:
+        fb = getattr(self._rt.hermes, "_acp_fallback", None)
+        client = getattr(fb, "_client", None) if fb else None
+        if client is None:
+            return False
+        cmd_str = " ".join(self._config.hermes_acp_cmd)
+        self._record_event("hermes", f"Khởi chạy ngầm Hermes ACP Headless ({cmd_str})...")
+        await client.ensure_started()
+        self._last_errors["hermes"] = ""
+        self._last_started_at["hermes"] = _now_iso()
+        self._record_event("hermes", "Hermes ACP Headless đã sẵn sàng chạy ngầm (không phụ thuộc Telegram / API 8642).")
+        return True
 
     async def _spawn_hermes_process(self, hermes_bin: str) -> Any:
         if self._spawn_hermes_fn is not None:
@@ -348,13 +387,56 @@ class HeadlessAgentSupervisor:
                     self._record_event(eng, f"Không thể khởi chạy ngầm DeepSeek Harness: {exc}")
                 return await self.get_engine_status(eng)
 
-            # Hermes Agent headless API server
+            if eng == "hq":
+                if not self._config.hq_agent_cmd:
+                    self._last_errors[eng] = "Chưa tìm thấy binary 'hq-agent' trên máy này."
+                    return await self.get_engine_status(eng)
+                if self._rt.hq._client.is_running:
+                    self._last_errors[eng] = ""
+                    return await self.get_engine_status(eng)
+                self._record_restart(eng)
+                self._record_event(eng, f"Khởi chạy ngầm HQ Agent Rust ACP ({' '.join(self._config.hq_agent_cmd)})...")
+                try:
+                    await self._rt.hq._client.ensure_started()
+                    self._last_errors[eng] = ""
+                    self._last_started_at[eng] = _now_iso()
+                    self._record_event(eng, "HQ Agent (Rust ACP) đã sẵn sàng chạy ngầm siêu nhẹ.")
+                except Exception as exc:
+                    self._last_errors[eng] = str(exc)[:240]
+                    self._record_event(eng, f"Không thể khởi chạy ngầm HQ Agent: {exc}")
+                return await self.get_engine_status(eng)
+
+            # Hermes Agent headless (prefer existing HTTP 8642, otherwise headless ACP or HTTP gateway)
             if await self._probe_hermes_http():
                 self._last_errors[eng] = ""
                 await self._rt.hermes.reconnect()
                 return await self.get_engine_status(eng)
 
+            if self._is_hermes_acp_running():
+                self._last_errors[eng] = ""
+                return await self.get_engine_status(eng)
+
+            # When HTTP API Server isn't explicitly enabled in ~/.hermes/.env (or on Windows where
+            # `hermes gateway run` fails on revoked Telegram tokens / broken uv trampolines),
+            # run Hermes via its official headless ACP stdio server directly.
+            if self._spawn_hermes_fn is None and self._has_hermes_acp() and not self._hermes_api_server_enabled():
+                self._record_restart(eng)
+                try:
+                    await self._start_hermes_acp_headless()
+                except Exception as exc:
+                    self._last_errors[eng] = str(exc)[:240]
+                    self._record_event(eng, f"Không thể khởi chạy ngầm Hermes ACP: {exc}")
+                return await self.get_engine_status(eng)
+
             if not self._hermes_bin:
+                if self._has_hermes_acp():
+                    self._record_restart(eng)
+                    try:
+                        await self._start_hermes_acp_headless()
+                    except Exception as exc:
+                        self._last_errors[eng] = str(exc)[:240]
+                        self._record_event(eng, f"Không thể khởi chạy ngầm Hermes ACP: {exc}")
+                    return await self.get_engine_status(eng)
                 self._last_errors[eng] = "Chưa tìm thấy binary 'hermes' trên máy này."
                 return await self.get_engine_status(eng)
 
@@ -381,6 +463,19 @@ class HeadlessAgentSupervisor:
                     self._record_event(eng, f"Hermes API Server đã lên sóng ngầm tại {self._config.hermes_base_url}.")
                 elif not self._is_managed_hermes_alive():
                     code = getattr(self._hermes_proc, "returncode", "?")
+                    # Automatic seamless fallback to Hermes ACP Headless if `hermes gateway run` exited early
+                    if self._spawn_hermes_fn is None and self._has_hermes_acp():
+                        self._record_event(
+                            eng,
+                            f"Hermes gateway thoát sớm (exit code {code}); tự động chuyển sang Hermes ACP Headless...",
+                        )
+                        try:
+                            await self._start_hermes_acp_headless()
+                            return await self.get_engine_status(eng)
+                        except Exception as acp_exc:
+                            self._last_errors[eng] = f"Hermes thoát sớm (exit {code}); ACP fallback lỗi: {acp_exc}"[:240]
+                            self._record_event(eng, self._last_errors[eng])
+                            return await self.get_engine_status(eng)
                     self._last_errors[eng] = f"Hermes thoát sớm (exit code {code}). Xem log Hermes để kiểm tra."
                     self._record_event(eng, self._last_errors[eng])
                 else:
@@ -403,8 +498,15 @@ class HeadlessAgentSupervisor:
             elif eng == "harness":
                 with suppress(Exception):
                     await self._rt.harness._client.close()
+            elif eng == "hq":
+                with suppress(Exception):
+                    await self._rt.hq._client.close()
             elif eng == "hermes":
                 await self._terminate_managed_hermes()
+                fb = getattr(self._rt.hermes, "_acp_fallback", None)
+                if fb is not None and getattr(fb, "_client", None) is not None:
+                    with suppress(Exception):
+                        await fb._client.close()
             return await self.get_engine_status(eng)
 
     async def restart_engine(self, engine: str) -> dict[str, Any]:
@@ -429,7 +531,7 @@ class HeadlessAgentSupervisor:
                     if val:
                         self._manually_stopped.discard(eng)
         if isinstance(overrides, dict):
-            for key in ("agy_bin", "hermes_bin", "harness_entry"):
+            for key in ("agy_bin", "hermes_bin", "harness_entry", "hq_agent_bin"):
                 if key in overrides and overrides[key] is not None:
                     self._overrides[key] = str(overrides[key]).strip()
         self._save_persisted_config()
@@ -494,10 +596,39 @@ class HeadlessAgentSupervisor:
                 "details": details,
             }
 
+        if eng == "hq":
+            installed = bool(self._config.hq_agent_cmd)
+            running = bool(getattr(self._rt.hq, "_client", None) and self._rt.hq._client.is_running)
+            proc = getattr(self._rt.hq._client, "_proc", None) if hasattr(self._rt.hq, "_client") else None
+            pid = getattr(proc, "pid", None) if (running and proc is not None) else None
+            mode = "managed_headless" if running else ("not_installed" if not installed else "stopped")
+            cmd_str = " ".join(self._config.hq_agent_cmd)
+            details = "Đang chạy ngầm HQ Agent Rust ACP (siêu nhẹ, hỗ trợ Custom API & MCP)" if running else (
+                "Chưa cài binary hq-agent trên máy này" if not installed else (
+                    self._last_errors[eng] or "Sẵn sàng khởi chạy ngầm"
+                )
+            )
+            return {
+                "id": "hq",
+                "name": "HQ Agent (Rust ACP)",
+                "installed": installed,
+                "running": running,
+                "mode": mode,
+                "pid": pid,
+                "binary_path": cmd_str,
+                "auto_start": auto_on,
+                "restart_count": restarts,
+                "last_started_at": self._last_started_at[eng],
+                "last_error": self._last_errors[eng],
+                "details": details,
+            }
+
         # hermes
         http_ok = await self._probe_hermes_http()
+        acp_ok = self._is_hermes_acp_running()
         managed_alive = self._is_managed_hermes_alive()
-        installed = bool(self._hermes_bin) or http_ok
+        installed = bool(self._hermes_bin) or self._has_hermes_acp() or http_ok
+        bin_display = self._hermes_bin or " ".join(self._config.hermes_acp_cmd)
         if http_ok:
             mode = "managed_headless" if managed_alive else "external_running"
             pid = getattr(self._hermes_proc, "pid", None) if managed_alive else None
@@ -506,6 +637,13 @@ class HeadlessAgentSupervisor:
                 if managed_alive
                 else f"Đang chạy ngầm bởi dịch vụ hệ thống ({self._config.hermes_base_url})"
             )
+        elif acp_ok:
+            fb = getattr(self._rt.hermes, "_acp_fallback", None)
+            acp_proc = getattr(getattr(fb, "_client", None), "_proc", None) if fb else None
+            mode = "managed_headless"
+            pid = getattr(acp_proc, "pid", None) if acp_proc is not None else None
+            bin_display = " ".join(self._config.hermes_acp_cmd) or bin_display
+            details = "Đang chạy ngầm ACP Headless (không cần mở Hermes / miễn nhiễm lỗi Telegram)"
         elif managed_alive:
             mode = "starting"
             pid = getattr(self._hermes_proc, "pid", None)
@@ -521,12 +659,12 @@ class HeadlessAgentSupervisor:
 
         return {
             "id": "hermes",
-            "name": "Hermes Agent (API Server)",
+            "name": "Hermes Agent (ACP / API)",
             "installed": installed,
-            "running": http_ok,
+            "running": http_ok or acp_ok,
             "mode": mode,
             "pid": pid,
-            "binary_path": self._hermes_bin or "",
+            "binary_path": bin_display,
             "auto_start": auto_on,
             "restart_count": restarts,
             "last_started_at": self._last_started_at[eng],
@@ -579,13 +717,18 @@ class HeadlessAgentSupervisor:
                 if cand.is_file():
                     lines = _tail_file(cand, max_lines=limit)
                     break
-            lines = (lines + list(self._event_logs["hermes"]))[-limit:]
+            fb = getattr(self._rt.hermes, "_acp_fallback", None)
+            acp_stderr = list(getattr(getattr(fb, "_client", None), "_last_stderr", []) or []) if fb else []
+            lines = (lines + acp_stderr + list(self._event_logs["hermes"]))[-limit:]
         elif src == "antigravity":
             stderr_lines = list(getattr(getattr(self._rt.antigravity, "_client", None), "_last_stderr", []) or [])
             lines = (list(self._event_logs["antigravity"]) + stderr_lines)[-limit:]
         elif src == "harness":
             stderr_lines = list(getattr(getattr(self._rt.harness, "_client", None), "_last_stderr", []) or [])
             lines = (list(self._event_logs["harness"]) + stderr_lines)[-limit:]
+        elif src == "hq":
+            stderr_lines = list(getattr(getattr(self._rt.hq, "_client", None), "_last_stderr", []) or [])
+            lines = (list(self._event_logs["hq"]) + stderr_lines)[-limit:]
         else:
             raise ValueError(f"Nguồn log không hợp lệ: {source}")
 
@@ -610,8 +753,11 @@ class HeadlessAgentSupervisor:
             elif eng == "harness":
                 if self._config.harness_cmd and not self._rt.harness._client.is_running:
                     await self.start_engine("harness", manual=False)
+            elif eng == "hq":
+                if self._config.hq_agent_cmd and not self._rt.hq._client.is_running:
+                    await self.start_engine("hq", manual=False)
             elif eng == "hermes":
-                if self._hermes_bin and not self._is_managed_hermes_alive():
+                if (self._hermes_bin or self._has_hermes_acp()) and not self._is_managed_hermes_alive() and not self._is_hermes_acp_running():
                     if not await self._probe_hermes_http():
                         await self.start_engine("hermes", manual=False)
 

@@ -20,19 +20,54 @@ logger = logging.getLogger("agent_gateway.hermes")
 
 
 class _HermesAcpFallback(AcpAdapterBase):
-    """Headless ACP v1 stdio fallback using `hermes-acp --accept-hooks` when HTTP port 8642 is offline."""
+    """Headless ACP v1 stdio fallback using `hermes-acp` / `python -m acp_adapter.entry` when HTTP port 8642 is offline."""
 
     engine_id = "hermes"
     engine_name = "Hermes Agent"
     engine_subtitle = "ACP Headless (hermes-acp)"
 
-    def __init__(self, config: GatewayConfig, bus: Any) -> None:
+    def __init__(
+        self,
+        config: GatewayConfig,
+        bus: Any,
+        *,
+        context_seed_fn: Any = None,
+    ) -> None:
         super().__init__(
             list(config.hermes_acp_cmd),
             bus,
             auth_method_id=None,
+            env_overrides=dict(config.hermes_acp_env) if config.hermes_acp_env else None,
             approval_decider=config.should_auto_approve,
         )
+        self._context_seed_fn = context_seed_fn
+
+    async def _build_context_seed(self, session_id: str) -> str:
+        if callable(self._context_seed_fn):
+            try:
+                return str(await self._context_seed_fn(session_id) or "")
+            except Exception:
+                return ""
+        return ""
+
+    async def resume_session(self, session_id: str, cwd: str) -> dict[str, Any]:
+        # hermes-acp's `session/resume` silently creates a new UUID without returning it
+        # in the JSON-RPC response when an old SQLite session ID isn't loaded in RAM, which
+        # caused subsequent `session/prompt` calls with the old ID to fail with "session not found".
+        # Raise AcpError so AcpAdapterBase cleanly creates a fresh `session/new` with a known
+        # UUID, binds the alias, and injects the historical SQLite context seed.
+        from ..acp_client import AcpError
+
+        if session_id not in self._sessions:
+            raise AcpError(f"Hermes ACP session {session_id} not loaded in RAM; bridging via session/new")
+        return await super().resume_session(session_id, cwd)
+
+    async def load_session(self, session_id: str, cwd: str) -> dict[str, Any]:
+        from ..acp_client import AcpError
+
+        if session_id not in self._sessions:
+            raise AcpError(f"Hermes ACP session {session_id} not loaded in RAM; bridging via session/new")
+        return await super().load_session(session_id, cwd)
 
 
 def _epoch_to_iso(ts: Any) -> str:
@@ -75,7 +110,15 @@ class HermesAdapter:
         self._status_refresh_task: asyncio.Task[Any] | None = None
         self._shutting_down: bool = False
         self._acp_fallback: _HermesAcpFallback | None = (
-            _HermesAcpFallback(config, bus) if config.hermes_acp_cmd else None
+            _HermesAcpFallback(
+                config,
+                bus,
+                context_seed_fn=lambda sid: self._build_context_seed(
+                    sid, self._session_profiles.get(sid)
+                ),
+            )
+            if config.hermes_acp_cmd
+            else None
         )
         self._acp_sessions: set[str] = set()
         self._last_mode: str = "http"

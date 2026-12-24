@@ -27,6 +27,7 @@ from .acp_client import AcpSessionBusyError, is_acp_auth_or_connection_error
 from .adapters.antigravity import AntigravityAdapter
 from .adapters.harness import HarnessAdapter
 from .adapters.hermes import HermesAdapter
+from .adapters.hq import HqAgentAdapter
 from .auth_store import AuthError, AuthPrincipal, UserAuthStore
 from .config import GatewayConfig
 from .fleet_store import FleetStore
@@ -79,6 +80,7 @@ class GatewayRuntime:
         self.antigravity = AntigravityAdapter(self.config, self.bus)
         self.hermes = HermesAdapter(self.config, self.bus)
         self.harness = HarnessAdapter(self.config, self.bus)
+        self.hq = HqAgentAdapter(self.config, self.bus)
         self.supervisor = HeadlessAgentSupervisor(self)
         self.push_notifier = HubPushNotifier(self.config.state_dir)
         self.hub_poller = HubBackgroundPoller(self.push_notifier)
@@ -102,7 +104,12 @@ class GatewayRuntime:
         session_id = getattr(event, "session_id", "")
         engine = getattr(event, "engine", "antigravity")
         data = getattr(event, "data", {}) or {}
-        engine_label = {"antigravity": "Antigravity", "hermes": "Hermes", "harness": "Harness"}.get(engine, engine)
+        engine_label = {
+            "antigravity": "Antigravity",
+            "hermes": "Hermes",
+            "harness": "Harness",
+            "hq": "HQ Agent",
+        }.get(engine, engine)
 
         if ev_type == "approval.request":
             payload = dict(data)
@@ -207,12 +214,16 @@ class GatewayRuntime:
         hermes_db = self.config.hermes_home / "state.db"
         hermes_wal = hermes_db.with_name(hermes_db.name + "-wal")
         dsh_dir = self.config.dsh_home / "storages" / "session_projcache" / "sessions"
+        hq_db = self.config.state_dir / "hq_agent.db"
+        hq_wal = hq_db.with_name(hq_db.name + "-wal")
         return (
             _mtime(agy_db),
             _mtime(agy_wal),
             _mtime(hermes_db),
             _mtime(hermes_wal),
             _mtime(dsh_dir),
+            _mtime(hq_db),
+            _mtime(hq_wal),
         )
 
     def broadcast_global(self, event_type: str, data: dict[str, Any] | None = None) -> None:
@@ -286,6 +297,8 @@ class GatewayRuntime:
             return self.hermes
         if engine == "harness":
             return self.harness
+        if engine == "hq":
+            return self.hq
         raise HTTPException(status_code=404, detail=f"Unknown engine: {engine}")
 
     async def recover_interrupted_sessions(self, *, delay_seconds: float = 2.0) -> list[str]:
@@ -302,7 +315,7 @@ class GatewayRuntime:
         for sess in pending:
             session_id = str(sess.get("session_id") or "")
             raw_engine = str(sess.get("engine") or "antigravity")
-            if not session_id or raw_engine not in ("antigravity", "hermes", "harness"):
+            if not session_id or raw_engine not in ("antigravity", "hermes", "harness", "hq"):
                 continue
             engine: EngineId = raw_engine  # type: ignore[assignment]
             cwd = str(sess.get("cwd") or "") or None
@@ -424,6 +437,7 @@ class GatewayRuntime:
             self.antigravity.shutdown(),
             self.hermes.shutdown(),
             self.harness.shutdown(),
+            self.hq.shutdown(),
             self.remote_worker.shutdown(),
             self.group_orchestrator.shutdown(),
             return_exceptions=True,
@@ -1164,6 +1178,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     @app.get("/v1/engines", dependencies=[Depends(require_auth)])
     async def list_engines(compact: bool = Query(default=False)) -> dict[str, Any]:
         engines = await asyncio.gather(
+            rt.hq.get_status(),
             rt.antigravity.get_status(),
             rt.hermes.get_status(),
             rt.harness.get_status(),
@@ -1280,6 +1295,30 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get("/v1/hq-agent/config", dependencies=[Depends(require_auth)])
+    async def get_hq_agent_config() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.hq.get_public_config)
+
+    @app.put("/v1/hq-agent/config", dependencies=[Depends(require_admin)])
+    async def update_hq_agent_config(payload: dict[str, Any]) -> dict[str, Any]:
+        updated = await asyncio.to_thread(rt.hq.update_config, payload)
+        rt.broadcast_global("engines.updated", {"engine": "hq"})
+        return updated
+
+    @app.post("/v1/hq-agent/import-hermes", dependencies=[Depends(require_admin)])
+    async def import_hq_agent_from_hermes() -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.hq.import_from_hermes)
+        rt.broadcast_global("engines.updated", {"engine": "hq"})
+        return res
+
+    @app.post("/v1/hq-agent/providers/test", dependencies=[Depends(require_admin)])
+    async def test_hq_agent_provider(payload: dict[str, Any]) -> dict[str, Any]:
+        return await rt.hq.test_provider(payload)
+
+    @app.post("/v1/hq-agent/providers/models", dependencies=[Depends(require_admin)])
+    async def list_hq_agent_provider_models(payload: dict[str, Any]) -> dict[str, Any]:
+        return await rt.hq.fetch_provider_models(payload)
+
     @app.get("/v1/quota", dependencies=[Depends(require_auth)])
     async def get_quota(
         engine: EngineId | None = Query(default=None),
@@ -1287,9 +1326,11 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         profile: str | None = Query(default=None),
         refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
-        targets: list[EngineId] = [engine] if engine else ["antigravity", "hermes", "harness"]
+        targets: list[EngineId] = [engine] if engine else ["hq", "antigravity", "hermes", "harness"]
 
         async def _one(eid: EngineId) -> Any:
+            if eid == "hq":
+                return await rt.hq.get_quota(session_id=session_id)
             if eid == "antigravity":
                 return await rt.antigravity.get_quota(force=refresh)
             if eid == "hermes":
@@ -1453,7 +1494,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         )
         merged: dict[str, dict[str, Any]] = {s["session_id"]: s for s in stored}
 
-        target_engines: list[EngineId] = [engine] if engine else ["antigravity", "hermes", "harness"]
+        target_engines: list[EngineId] = [engine] if engine else ["hq", "antigravity", "hermes", "harness"]
         live_lists = await asyncio.gather(
             *(rt.adapter_for(eng).list_sessions(cwd=resolved_cwd, profile=profile) for eng in target_engines),
             return_exceptions=True,
@@ -1490,7 +1531,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         res = await list_sessions(engine=None, profile=None, cwd=cwd, limit=200)
         sessions = res.get("sessions") or []
-        counts = {"antigravity": 0, "hermes": 0, "harness": 0}
+        counts = {"hq": 0, "antigravity": 0, "hermes": 0, "harness": 0}
         for s in sessions:
             eng = str(s.get("engine") or "")
             if eng in counts:
@@ -1714,7 +1755,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             msg = str(exc)
-            if engine in ("antigravity", "harness") and is_acp_auth_or_connection_error(exc):
+            if engine in ("antigravity", "harness", "hq") and is_acp_auth_or_connection_error(exc):
                 msg = (
                     f"Lỗi kết nối/xác thực ACP ({msg}). "
                     "Nếu bạn vừa đổi tài khoản, hãy bấm 'Làm mới kết nối ACP' hoặc chạy 'agy login' trên máy chủ."

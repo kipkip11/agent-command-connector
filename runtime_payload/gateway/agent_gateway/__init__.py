@@ -1,3 +1,3 @@
-"""Unified Mac Control Gateway for Antigravity, Hermes Agent, and DeepSeek Harness."""
+"""Unified Control Gateway for Antigravity, Hermes Agent, DeepSeek Harness, and HQ Agent (Rust)."""
 
-__version__ = "2.5.1"
+__version__ = "2.6.0"
