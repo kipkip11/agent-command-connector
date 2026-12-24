@@ -1,3 +1,3 @@
 """Unified Control Gateway for Antigravity, Hermes Agent, DeepSeek Harness, and HQ Agent (Rust)."""
 
-__version__ = "2.12.0"
+__version__ = "2.13.0"
