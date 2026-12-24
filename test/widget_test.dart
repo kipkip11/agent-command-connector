@@ -19,7 +19,7 @@ void main() {
     expect(ConnectorController.isNewerVersion('2.4.9', '2.5.0'), isFalse);
   });
 
-  testWidgets('Connector GUI renders 4 navigation tabs and 3 headless agent cards',
+  testWidgets('Connector GUI renders 4 navigation tabs and 4 headless agent cards',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1200, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -30,15 +30,16 @@ void main() {
     await tester.pump();
 
     expect(find.text('Kết nối & Tài khoản'), findsOneWidget);
-    expect(find.text('3 Agent chạy ngầm'), findsOneWidget);
+    expect(find.text('4 Agent chạy ngầm'), findsOneWidget);
     expect(find.text('Nhật ký trực tiếp'), findsOneWidget);
     expect(find.text('Cập nhật tự động'), findsOneWidget);
 
-    await tester.tap(find.text('3 Agent chạy ngầm'));
+    await tester.tap(find.text('4 Agent chạy ngầm'));
     await tester.pump();
 
+    expect(find.text('HQ AGENT (RUST ACP)'), findsOneWidget);
     expect(find.text('ANTIGRAVITY IDE (ACP)'), findsOneWidget);
-    expect(find.text('HERMES AGENT (API SERVER)'), findsOneWidget);
+    expect(find.text('HERMES AGENT (ACP / API)'), findsOneWidget);
     expect(find.text('DEEPSEEK HARNESS (ACP)'), findsOneWidget);
   });
 }
