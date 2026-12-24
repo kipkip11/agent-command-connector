@@ -271,6 +271,54 @@ def _download_and_stage_update(
     return pkg_root
 
 
+def _sync_hq_agent_binary(pkg_root: Path, state_dir: Path, log_file: Path) -> bool:
+    """Sync bundled pure-Rust hq-agent binary safely (fresh inode on macOS ARM64; unlock on Windows)."""
+    import platform as _plat
+
+    bin_src_dir = pkg_root / "bin"
+    if not bin_src_dir.is_dir():
+        return False
+    sys_name = _plat.system().lower()
+    if os.name == "nt" or sys_name == "windows":
+        candidates = ("hq-agent.exe", "hq-agent-windows-x64.exe")
+        dst_name = "hq-agent.exe"
+    elif sys_name == "darwin":
+        candidates = ("hq-agent-macos-arm64", "hq-agent")
+        dst_name = "hq-agent"
+    else:
+        candidates = ("hq-agent-linux-x64", "hq-agent")
+        dst_name = "hq-agent"
+
+    src_bin = next((bin_src_dir / c for c in candidates if (bin_src_dir / c).is_file()), None)
+    if src_bin is None:
+        return False
+
+    dst_dir = state_dir / "bin"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst_bin = dst_dir / dst_name
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "hq-agent.exe"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=6,
+            )
+            time.sleep(0.3)
+        # Always unlink existing binary first so macOS ARM64 gets a fresh inode (prevents SIGKILL 137)
+        if dst_bin.exists():
+            dst_bin.unlink()
+        shutil.copy2(src_bin, dst_bin)
+        if os.name != "nt":
+            dst_bin.chmod(0o755)
+        _log(log_file, f"Synced hq-agent binary -> {dst_bin}")
+        return True
+    except Exception as exc:
+        _log(log_file, f"Warning: could not sync hq-agent binary: {exc}")
+        return False
+
+
 def _terminate_proc(proc: subprocess.Popen[Any] | None) -> None:
     if proc is None or proc.poll() is not None:
         return
@@ -422,6 +470,7 @@ def main() -> None:
                     updated_wd = new_scripts / "gateway_watchdog.pyw"
                     if updated_wd.is_file():
                         shutil.copy2(updated_wd, state_dir / "gateway_watchdog.pyw")
+                _sync_hq_agent_binary(pkg_root, state_dir, log_file)
                 if req_changed:
                     _log(log_file, "requirements.txt changed; updating Python dependencies silently...")
                     pip_kwargs: dict[str, Any] = {

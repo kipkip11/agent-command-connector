@@ -7,7 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
-const String kConnectorAppVersion = '2.8.1';
+const String kConnectorAppVersion = '2.8.2';
 const String kDefaultHubUrl = 'https://agent.hoangquoc.click';
 
 class SupervisedEngineInfo {
@@ -691,6 +691,14 @@ class ConnectorController extends ChangeNotifier {
       await dstBinDir.create(recursive: true);
       final hqDst = File('${dstBinDir.path}${Platform.pathSeparator}$hqDstName');
       try {
+        if (Platform.isWindows) {
+          await Process.run('taskkill', ['/F', '/IM', 'hq-agent.exe']);
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+        // Always unlink existing binary first so macOS ARM64 gets a fresh inode (prevents SIGKILL 137)
+        if (hqDst.existsSync()) {
+          hqDst.deleteSync();
+        }
         await hqSrc.copy(hqDst.path);
         if (!Platform.isWindows) {
           await Process.run('chmod', ['+x', hqDst.path]);

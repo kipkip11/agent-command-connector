@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -13,10 +15,17 @@ void main() {
     expect(map['RELAY_MACHINE_NAME'], 'PC-Win');
   });
 
-  test('ConnectorController semver comparison works', () {
+  test('ConnectorController semver comparison works & version matches pubspec.yaml', () {
     expect(ConnectorController.isNewerVersion('2.5.1', '2.5.0'), isTrue);
     expect(ConnectorController.isNewerVersion('2.5.0', '2.5.0'), isFalse);
     expect(ConnectorController.isNewerVersion('2.4.9', '2.5.0'), isFalse);
+    final pubspec = File('pubspec.yaml').readAsStringSync();
+    final match = RegExp(r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)', multiLine: true)
+        .firstMatch(pubspec);
+    expect(match, isNotNull);
+    final pubVer = match!.group(1)!;
+    expect(kConnectorAppVersion, equals(pubVer));
+    expect(ConnectorController.isNewerVersion(pubVer, kConnectorAppVersion), isFalse);
   });
 
   testWidgets('Connector GUI renders 4 navigation tabs and 4 headless agent cards',

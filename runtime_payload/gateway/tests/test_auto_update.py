@@ -146,6 +146,26 @@ def test_watchdog_zip_slip_guard_blocks_traversal(tmp_path: Path):
     assert (root / "gateway" / "__init__.py").is_file()
     assert mod._sha256_file(good_zip) == hashlib.sha256(good_zip.read_bytes()).hexdigest()
 
+    # Verify _sync_hq_agent_binary replaces existing binary cleanly (fresh inode on macOS/Linux)
+    import os
+    import platform as _plat
+
+    pkg_root = tmp_path / "pkg_bin"
+    (pkg_root / "bin").mkdir(parents=True)
+    bin_name = (
+        "hq-agent.exe"
+        if os.name == "nt"
+        else ("hq-agent-macos-arm64" if _plat.system().lower() == "darwin" else "hq-agent-linux-x64")
+    )
+    (pkg_root / "bin" / bin_name).write_bytes(b"NEW_HQ_AGENT_3_1_0")
+    st_dir = tmp_path / "st"
+    (st_dir / "bin").mkdir(parents=True)
+    dst_name = "hq-agent.exe" if os.name == "nt" else "hq-agent"
+    old_dst = st_dir / "bin" / dst_name
+    old_dst.write_bytes(b"OLD_HQ_AGENT")
+    assert mod._sync_hq_agent_binary(pkg_root, st_dir, tmp_path / "gw.log") is True
+    assert old_dst.read_bytes() == b"NEW_HQ_AGENT_3_1_0"
+
 
 def test_antigravity_start_login_parses_ansi_chunked_url_without_newline(tmp_path: Path) -> None:
     import asyncio
