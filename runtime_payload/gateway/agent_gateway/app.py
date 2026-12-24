@@ -1388,6 +1388,10 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     async def delete_hq_agent_schedule(job_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(rt.hq.delete_schedule, job_id)
 
+    @app.get("/v1/hq-agent/security/audit", dependencies=[Depends(require_auth)])
+    async def audit_hq_agent_security() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.hq.audit_extensions)
+
     @app.get("/v1/quota", dependencies=[Depends(require_auth)])
     async def get_quota(
         engine: EngineId | None = Query(default=None),

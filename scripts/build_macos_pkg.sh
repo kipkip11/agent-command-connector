@@ -56,6 +56,11 @@ fi
 
 rsync -a --exclude '.venv' --exclude '__pycache__' --exclude '.pytest_cache' --exclude '*.pyc' --exclude '.DS_Store' "$SRC_GW/" "$PAYLOAD_DST/gateway/"
 rsync -a --exclude '__pycache__' --exclude '.DS_Store' "$SRC_SC/" "$PAYLOAD_DST/scripts/"
+if [ -d "$ROOT_DIR/runtime_payload/bin" ]; then
+  mkdir -p "$PAYLOAD_DST/bin"
+  rsync -a --exclude '.DS_Store' "$ROOT_DIR/runtime_payload/bin/" "$PAYLOAD_DST/bin/"
+  chmod +x "$PAYLOAD_DST/bin/hq-agent-macos-arm64" "$PAYLOAD_DST/bin/hq-agent-linux-x64" 2>/dev/null || true
+fi
 chmod +x "$PAYLOAD_DST/scripts/"*.sh "$PAYLOAD_DST/scripts/gateway_watchdog.pyw"
 
 # Strip extended attributes & deep-sign bundle

@@ -192,3 +192,42 @@ def test_hq_agent_v2_extensions_crud(tmp_path: Path) -> None:
         assert client.delete("/v1/hq-agent/plugins/ping-tool", headers=headers).status_code == 200
         assert client.delete("/v1/hq-agent/skills/my-auto-skill", headers=headers).status_code == 200
         assert client.delete("/v1/hq-agent/memory/rule.lang", headers=headers).status_code == 200
+
+        # 6. Bridges, Media, Browser secret preservation & Security Audit
+        rb = client.put(
+            "/v1/hq-agent/config",
+            headers=headers,
+            json={
+                "bridges": {
+                    "telegram_enabled": True,
+                    "telegram_bot_token": "123456:ABC-REAL-BOT-TOKEN",
+                    "telegram_allowed_users": ["999888"],
+                    "discord_webhook_url": "https://discord.com/api/webhooks/1/2",
+                },
+                "media": {
+                    "image_provider": "fal",
+                    "fal_api_key": "fal-secret-xyz987",
+                    "tts_voice": "vi-VN-NamMinhNeural",
+                },
+                "browser": {"cdp_port": 9231},
+            },
+        )
+        assert rb.status_code == 200
+        jb = rb.json()
+        assert jb["bridges"]["has_telegram_token"] is True
+        assert "REAL-BOT" not in jb["bridges"]["telegram_token_masked"]
+        assert jb["media"]["has_fal_api_key"] is True
+        assert jb["browser"]["cdp_port"] == 9231
+
+        # Re-save with masked token -> original secret must be preserved
+        client.put(
+            "/v1/hq-agent/config",
+            headers=headers,
+            json={"bridges": {"telegram_enabled": False, "telegram_bot_token": jb["bridges"]["telegram_token_masked"]}},
+        )
+        raw_cfg = json.loads((tmp_path / "state" / "hq_agent.json").read_text(encoding="utf-8"))
+        assert raw_cfg["bridges"]["telegram_bot_token"] == "123456:ABC-REAL-BOT-TOKEN"
+
+        ra = client.get("/v1/hq-agent/security/audit", headers=headers)
+        assert ra.status_code == 200
+        assert ra.json()["risk_level"] == "safe"

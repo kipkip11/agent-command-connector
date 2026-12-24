@@ -253,6 +253,12 @@ class HqAgentAdapter(AcpAdapterBase):
                     "enabled": bool(p.get("enabled", True)),
                 }
             )
+        bridges_raw = cfg.get("bridges") if isinstance(cfg.get("bridges"), dict) else {}
+        tg_tok = str(bridges_raw.get("telegram_bot_token") or "")
+        media_raw = cfg.get("media") if isinstance(cfg.get("media"), dict) else {}
+        img_key = str(media_raw.get("image_api_key") or "")
+        fal_key = str(media_raw.get("fal_api_key") or "")
+        browser_raw = cfg.get("browser") if isinstance(cfg.get("browser"), dict) else {}
         return {
             "ok": True,
             "binary_installed": self.is_configured,
@@ -268,6 +274,32 @@ class HqAgentAdapter(AcpAdapterBase):
             "load_workspace_skills": bool(cfg.get("load_workspace_skills", True)),
             "providers": public_providers,
             "mcp_servers": cfg.get("mcp_servers") or [],
+            "bridges": {
+                "telegram_enabled": bool(bridges_raw.get("telegram_enabled", False)),
+                "has_telegram_token": bool(tg_tok.strip()),
+                "telegram_token_masked": _mask_secret(tg_tok),
+                "telegram_allowed_users": [
+                    str(u).strip()
+                    for u in (bridges_raw.get("telegram_allowed_users") or [])
+                    if str(u).strip()
+                ],
+                "discord_webhook_url": str(bridges_raw.get("discord_webhook_url") or ""),
+                "custom_webhook_url": str(bridges_raw.get("custom_webhook_url") or ""),
+            },
+            "media": {
+                "image_provider": str(media_raw.get("image_provider") or "openai_compat"),
+                "image_base_url": str(media_raw.get("image_base_url") or ""),
+                "has_image_api_key": bool(img_key.strip()),
+                "image_api_key_masked": _mask_secret(img_key),
+                "image_model": str(media_raw.get("image_model") or "gpt-image-1"),
+                "has_fal_api_key": bool(fal_key.strip()),
+                "fal_api_key_masked": _mask_secret(fal_key),
+                "tts_voice": str(media_raw.get("tts_voice") or "vi-VN-HoaiMyNeural"),
+            },
+            "browser": {
+                "cdp_url": str(browser_raw.get("cdp_url") or ""),
+                "cdp_port": int(browser_raw.get("cdp_port") or 9229),
+            },
             "presets": PROVIDER_PRESETS,
         }
 
@@ -372,10 +404,74 @@ class HqAgentAdapter(AcpAdapterBase):
                         "env": {str(k): str(v) for k, v in (m.get("env") or {}).items() if str(k).strip()},
                         "url": str(m.get("url") or "").strip(),
                         "headers": {str(k): str(v) for k, v in (m.get("headers") or {}).items() if str(k).strip()},
+                        "oauth_token_url": str(m.get("oauth_token_url") or "").strip(),
+                        "oauth_client_id": str(m.get("oauth_client_id") or "").strip(),
+                        "oauth_client_secret": str(m.get("oauth_client_secret") or "").strip(),
                         "enabled": bool(m.get("enabled", True)),
                     }
                 )
             current["mcp_servers"] = clean_mcps
+
+        if "bridges" in payload and isinstance(payload["bridges"], dict):
+            b_in = payload["bridges"]
+            b_cur = current.get("bridges") if isinstance(current.get("bridges"), dict) else {}
+            in_tok = b_in.get("telegram_bot_token")
+            if b_in.get("clear_telegram_token"):
+                final_tg_tok = ""
+            elif isinstance(in_tok, str) and in_tok.strip() and "•" not in in_tok:
+                final_tg_tok = in_tok.strip()
+            else:
+                final_tg_tok = str(b_cur.get("telegram_bot_token") or "")
+            raw_users = b_in.get("telegram_allowed_users")
+            if isinstance(raw_users, list):
+                users = [str(u).strip() for u in raw_users if str(u).strip()]
+            elif isinstance(raw_users, str):
+                users = [u.strip() for u in re.split(r"[,\n]+", raw_users) if u.strip()]
+            else:
+                users = list(b_cur.get("telegram_allowed_users") or [])
+            current["bridges"] = {
+                "telegram_enabled": bool(b_in.get("telegram_enabled", b_cur.get("telegram_enabled", False))),
+                "telegram_bot_token": final_tg_tok,
+                "telegram_allowed_users": users,
+                "discord_webhook_url": str(b_in.get("discord_webhook_url", b_cur.get("discord_webhook_url", "")) or "").strip(),
+                "custom_webhook_url": str(b_in.get("custom_webhook_url", b_cur.get("custom_webhook_url", "")) or "").strip(),
+            }
+
+        if "media" in payload and isinstance(payload["media"], dict):
+            m_in = payload["media"]
+            m_cur = current.get("media") if isinstance(current.get("media"), dict) else {}
+            in_ikey = m_in.get("image_api_key")
+            final_ikey = (
+                in_ikey.strip()
+                if (isinstance(in_ikey, str) and in_ikey.strip() and "•" not in in_ikey)
+                else str(m_cur.get("image_api_key") or "")
+            )
+            in_fkey = m_in.get("fal_api_key")
+            final_fkey = (
+                in_fkey.strip()
+                if (isinstance(in_fkey, str) and in_fkey.strip() and "•" not in in_fkey)
+                else str(m_cur.get("fal_api_key") or "")
+            )
+            current["media"] = {
+                "image_provider": str(m_in.get("image_provider") or m_cur.get("image_provider") or "openai_compat").strip(),
+                "image_base_url": str(m_in.get("image_base_url", m_cur.get("image_base_url", "")) or "").strip().rstrip("/"),
+                "image_api_key": final_ikey,
+                "image_model": str(m_in.get("image_model") or m_cur.get("image_model") or "gpt-image-1").strip(),
+                "fal_api_key": final_fkey,
+                "tts_voice": str(m_in.get("tts_voice") or m_cur.get("tts_voice") or "vi-VN-HoaiMyNeural").strip(),
+            }
+
+        if "browser" in payload and isinstance(payload["browser"], dict):
+            br_in = payload["browser"]
+            br_cur = current.get("browser") if isinstance(current.get("browser"), dict) else {}
+            try:
+                port = max(1024, min(65535, int(br_in.get("cdp_port") or br_cur.get("cdp_port") or 9229)))
+            except (TypeError, ValueError):
+                port = 9229
+            current["browser"] = {
+                "cdp_url": str(br_in.get("cdp_url", br_cur.get("cdp_url", "")) or "").strip().rstrip("/"),
+                "cdp_port": port,
+            }
 
         # Ensure active_provider_id and active_model stay valid
         providers = current.get("providers") or []
@@ -951,6 +1047,7 @@ class HqAgentAdapter(AcpAdapterBase):
         self._soul_path.write_text(content, encoding="utf-8")
         return {"ok": True, "extensions": self.get_extensions_summary()}
 
+
     def _ensure_db_tables_sync(self, conn: sqlite3.Connection) -> None:
         conn.executescript(
             """
@@ -996,6 +1093,7 @@ class HqAgentAdapter(AcpAdapterBase):
             conn.close()
         return {"ok": True, "extensions": self.get_extensions_summary()}
 
+
     def delete_memory(self, key: str) -> dict[str, Any]:
         if self._db_path.is_file():
             conn = sqlite3.connect(str(self._db_path), timeout=5.0)
@@ -1006,6 +1104,7 @@ class HqAgentAdapter(AcpAdapterBase):
             finally:
                 conn.close()
         return {"ok": True, "extensions": self.get_extensions_summary()}
+
 
     def save_plugin(self, payload: dict[str, Any]) -> dict[str, Any]:
         pid = _slug_id(str(payload.get("id") or payload.get("name") or ""))
@@ -1086,6 +1185,7 @@ class HqAgentAdapter(AcpAdapterBase):
             conn.close()
         return {"ok": True, "extensions": self.get_extensions_summary()}
 
+
     def delete_schedule(self, job_id: str) -> dict[str, Any]:
         if self._db_path.is_file():
             conn = sqlite3.connect(str(self._db_path), timeout=5.0)
@@ -1096,3 +1196,47 @@ class HqAgentAdapter(AcpAdapterBase):
             finally:
                 conn.close()
         return {"ok": True, "extensions": self.get_extensions_summary()}
+
+    def audit_extensions(self) -> dict[str, Any]:
+        """Static security audit across HQ custom skills and plugins (mirrors Rust security.rs)."""
+        rules: list[tuple[re.Pattern[str], str, bool]] = [
+            (re.compile(r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|~|\$HOME|\*)(\s|$|;|&&|\|)", re.I), "Destructive filesystem wipe (rm -rf)", True),
+            (re.compile(r"\b(curl|wget)\b[^\n|]{0,180}\|\s*(ba)?sh\b", re.I), "Remote pipe-to-shell (curl/wget | sh)", True),
+            (re.compile(r"/dev/tcp/[0-9a-zA-Z.\-]+/\d+", re.I), "Suspicious reverse shell (/dev/tcp)", True),
+            (re.compile(r"\b(mkfs|diskpart|format\s+[a-z]:)", re.I), "Destructive disk formatting", True),
+            (re.compile(r"(sk-[a-zA-Z0-9]{24,}|ghp_[a-zA-Z0-9]{20,})", re.I), "Hardcoded API key/token detected", False),
+        ]
+        findings: list[dict[str, Any]] = []
+        high = False
+        skills_audited = 0
+        plugins_audited = 0
+
+        if self._skills_dir.is_dir():
+            for p in self._skills_dir.rglob("SKILL.md"):
+                skills_audited += 1
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                for rx, msg, is_high in rules:
+                    if rx.search(txt):
+                        high = high or is_high
+                        findings.append({"kind": "skill", "id": p.parent.name, "severity": "high" if is_high else "warning", "message": msg})
+
+        if self._plugins_dir.is_dir():
+            for child in self._plugins_dir.iterdir():
+                if not child.is_dir():
+                    continue
+                plugins_audited += 1
+                for f in child.rglob("*"):
+                    if f.is_file() and f.stat().st_size < 512_000:
+                        txt = f.read_text(encoding="utf-8", errors="replace")
+                        for rx, msg, is_high in rules:
+                            if rx.search(txt):
+                                high = high or is_high
+                                findings.append({"kind": "plugin", "id": child.name, "file": f.name, "severity": "high" if is_high else "warning", "message": msg})
+
+        return {
+            "ok": True,
+            "risk_level": "high" if high else ("warning" if findings else "safe"),
+            "skills_audited": skills_audited,
+            "plugins_audited": plugins_audited,
+            "findings": findings,
+        }
