@@ -366,36 +366,36 @@ def test_acp_bridge_for_desktop_ide_session_and_hermes_profile_keys(tmp_path: Pa
     (dev_dir / ".env").write_text("API_SERVER_KEY=dev-secret-999\n", encoding="utf-8")
     assert rt.hermes._headers("dev")["Authorization"] == "Bearer dev-secret-999"
 
-    client = TestClient(app)
-    hdr = {"Authorization": "Bearer secret-token-123"}
+    with TestClient(app) as client:
+        hdr = {"Authorization": "Bearer secret-token-123"}
 
-    # Home dir git status check returns 200 non-git cleanly (no 403 error spam)
-    home_git = client.get("/v1/workspaces/git", headers=hdr, params={"cwd": str(Path.home())})
-    assert home_git.status_code == 200
-    assert home_git.json()["is_git"] is False
+        # Home dir git status check returns 200 non-git cleanly (no 403 error spam)
+        home_git = client.get("/v1/workspaces/git", headers=hdr, params={"cwd": str(Path.home())})
+        assert home_git.status_code == 200
+        assert home_git.json()["is_git"] is False
 
-    pr = client.post(
-        "/v1/sessions/antigravity/ide-only-uuid/prompt",
-        headers=hdr,
-        params={"cwd": str(project_dir)},
-        json={"prompt": "Continue work"},
-    )
-    assert pr.status_code == 200
-    import time
-    for _ in range(30):
-        if seen_acp_prompts:
-            break
-        time.sleep(0.05)
-    assert seen_acp_prompts
-    assert seen_acp_prompts[0][0] == "acp-bridged-99"
-    assert "Previous turn" in seen_acp_prompts[0][1]
-    assert "Continue work" in seen_acp_prompts[0][1]
+        pr = client.post(
+            "/v1/sessions/antigravity/ide-only-uuid/prompt",
+            headers=hdr,
+            params={"cwd": str(project_dir)},
+            json={"prompt": "Continue work"},
+        )
+        assert pr.status_code == 200
+        import time
+        for _ in range(30):
+            if seen_acp_prompts:
+                break
+            time.sleep(0.05)
+        assert seen_acp_prompts
+        assert seen_acp_prompts[0][0] == "acp-bridged-99"
+        assert "Previous turn" in seen_acp_prompts[0][1]
+        assert "Continue work" in seen_acp_prompts[0][1]
 
-    msgs = client.get("/v1/sessions/antigravity/ide-only-uuid/messages", headers=hdr).json()
-    assert any(
-        ev["type"] == "message.delta" and ev["data"]["delta"] == "Bridged reply OK"
-        for ev in msgs["events"]
-    )
+        msgs = client.get("/v1/sessions/antigravity/ide-only-uuid/messages", headers=hdr).json()
+        assert any(
+            ev["type"] == "message.delta" and ev["data"]["delta"] == "Bridged reply OK"
+            for ev in msgs["events"]
+        )
 
 
 def test_bootstrap_quota_reconnect_and_hermes_circuit_breaker(tmp_path: Path):

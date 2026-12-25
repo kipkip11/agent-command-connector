@@ -59,6 +59,11 @@ from .models import (
 )
 from .session_store import SessionStore
 from .memory_hub import MemoryHub, is_quota_exhausted_error
+from .telemetry import TelemetryTracker
+from .browser_bridge import CdpBrowserBridge
+from .studio_vault import StudioVault, REPO_CATEGORIES
+from .agent_roster import AgentRosterManager
+from .studio_ops import StudioOpsHub
 from .stream_bus import SessionStreamBus
 from .relay import RelayHubRegistry, RelaySpokeClient
 from .agent_supervisor import HeadlessAgentSupervisor
@@ -81,6 +86,20 @@ class GatewayRuntime:
         self.group_orchestrator = GroupOrchestrator(self)
         self.bus = SessionStreamBus(store=self.store)
         self.memory_hub = MemoryHub(self.store)
+        self.telemetry = TelemetryTracker(self.config.state_dir / "telemetry.db")
+        self.browser_bridge = CdpBrowserBridge(self.config.state_dir)
+        self.studio_vault = StudioVault(
+            self.config.state_dir,
+            hermes_skills_dir=self.config.hermes_home / "skills",
+        )
+        self.agent_roster = AgentRosterManager(
+            self.config.state_dir,
+            hermes_home=self.config.hermes_home,
+        )
+        self.studio_ops = StudioOpsHub(
+            self.config.state_dir,
+            hermes_home=self.config.hermes_home,
+        )
         self.antigravity = AntigravityAdapter(self.config, self.bus, memory_hub=self.memory_hub)
         self.hermes = HermesAdapter(self.config, self.bus, memory_hub=self.memory_hub)
         self.harness = HarnessAdapter(self.config, self.bus, memory_hub=self.memory_hub)
@@ -105,6 +124,8 @@ class GatewayRuntime:
 
     async def _on_bus_event(self, event: Any) -> None:
         ev_type = getattr(event, "type", "")
+        if ev_type in ("metrics.delta", "turn.metrics"):
+            return
         session_id = getattr(event, "session_id", "")
         engine = getattr(event, "engine", "antigravity")
         data = getattr(event, "data", {}) or {}
@@ -114,6 +135,28 @@ class GatewayRuntime:
             "harness": "Harness",
             "hq": "HQ Agent",
         }.get(engine, engine)
+
+        if ev_type == "user.message":
+            session_meta = self.store.get_session(session_id) or {}
+            self.telemetry.on_user_message(
+                session_id,
+                engine,
+                str(data.get("text") or ""),
+                model=str(session_meta.get("model") or ""),
+            )
+            return
+        elif ev_type in ("message.delta", "thought.delta"):
+            delta_txt = str(data.get("delta") or "")
+            if delta_txt:
+                live = self.telemetry.on_delta(
+                    session_id,
+                    engine,
+                    delta_txt,
+                    is_thought=(ev_type == "thought.delta"),
+                )
+                if live is not None:
+                    await self.bus.publish(session_id, engine, "metrics.delta", live)
+            return
 
         if ev_type == "approval.request":
             payload = dict(data)
@@ -151,6 +194,20 @@ class GatewayRuntime:
         elif ev_type == "done":
             self.store.update_session_status(session_id, "idle")
             stop_reason = str(data.get("stop_reason") or "completed").strip().lower()
+            session_meta = self.store.get_session(session_id)
+            turn_metrics_summary: dict[str, Any] | None = None
+            try:
+                turn_metrics_summary = await asyncio.to_thread(
+                    self.telemetry.on_turn_done,
+                    session_id,
+                    engine,
+                    model=str((session_meta or {}).get("model") or ""),
+                    raw_usage=data.get("usage"),
+                    stop_reason=stop_reason,
+                )
+                await self.bus.publish(session_id, engine, "turn.metrics", turn_metrics_summary)
+            except Exception:
+                pass
             try:
                 profile_lbl = ""
                 if engine == "antigravity":
@@ -176,7 +233,6 @@ class GatewayRuntime:
                 )
                 return
             preview = self.bus.get_last_assistant_preview(session_id, max_len=160)
-            session_meta = self.store.get_session(session_id)
             session_title = str((session_meta or {}).get("title") or "").strip()
             done_payload = {
                 "session_id": session_id,
@@ -185,6 +241,7 @@ class GatewayRuntime:
                 "title": session_title,
                 "preview": preview,
                 "event_id": getattr(event, "event_id", ""),
+                "metrics": turn_metrics_summary,
             }
             self.broadcast_global("session.done", done_payload)
             is_error = stop_reason in ("error", "empty_turn", "interrupted")
@@ -1953,7 +2010,14 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             )
         if packet.get("artifacts_count"):
             banner_parts.append(f"Kế hoạch/Artifacts: {packet['artifacts_count']}")
-        banner_parts.append(f"Lịch sử bàn giao: {packet['turns_count']} lượt ({len(seed_text)} ký tự)")
+        capsule_tok = int(packet.get("capsule_tokens_est") or max(1, len(seed_text) // 4))
+        saved_tok = int(packet.get("saved_tokens_est") or 0)
+        mem_note = (
+            f"Bộ nhớ chung: ~{capsule_tok} tok (tiết kiệm ~{saved_tok} tok)"
+            if saved_tok > 0
+            else f"Bộ nhớ chung: ~{capsule_tok} tok"
+        )
+        banner_parts.append(mem_note)
 
         await rt.bus.publish(
             target_sid,
@@ -3254,6 +3318,382 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             "api_key": payload.get("api_key"),
         }
         return await rt.push_notifier.upsert_source_config(source, cfg)
+
+    # --- HQ AI Studio Shared Memory Fabric (Tier 1 Working State + Tier 2 FTS5 Facts + Tier 3 MCP) ---
+
+    @app.get("/v1/memory/state", dependencies=[Depends(require_auth)])
+    async def memory_get_state(
+        session_id: str = Query(default=""),
+        workspace_cwd: str = Query(default=""),
+    ) -> dict[str, Any]:
+        state = await asyncio.to_thread(
+            rt.memory_hub.get_working_state,
+            session_id=session_id,
+            workspace_cwd=workspace_cwd,
+        )
+        capsule = await asyncio.to_thread(
+            rt.memory_hub.render_working_state_capsule,
+            session_id=session_id,
+            workspace_cwd=workspace_cwd,
+        )
+        return {
+            "ok": True,
+            "state": state,
+            "capsule": capsule,
+            "capsule_tokens_est": max(0, len(capsule) // 4),
+        }
+
+    @app.put("/v1/memory/state", dependencies=[Depends(require_auth)])
+    async def memory_put_state(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            saved = await asyncio.to_thread(
+                rt.memory_hub.upsert_working_state,
+                session_id=str(payload.get("session_id") or ""),
+                workspace_cwd=str(payload.get("workspace_cwd") or ""),
+                goal=payload.get("goal"),
+                current_step=payload.get("current_step"),
+                next_step=payload.get("next_step"),
+                decisions=payload.get("decisions"),
+                files_touched=payload.get("files_touched"),
+                open_blockers=payload.get("open_blockers"),
+                last_engine=str(payload.get("last_engine") or "studio"),
+                last_model=str(payload.get("last_model") or ""),
+            )
+            return {"ok": True, "state": saved}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/memory/facts", dependencies=[Depends(require_auth)])
+    async def memory_list_or_recall_facts(
+        query: str = Query(default=""),
+        scope: str | None = Query(default=None),
+        workspace_cwd: str = Query(default=""),
+        session_id: str = Query(default=""),
+        limit: int = Query(default=12, ge=1, le=50),
+    ) -> dict[str, Any]:
+        facts = await asyncio.to_thread(
+            rt.memory_hub.recall_facts,
+            query=query,
+            scope=scope,
+            workspace_cwd=workspace_cwd,
+            session_id=session_id,
+            limit=limit,
+        )
+        return {"ok": True, "facts": facts, "count": len(facts)}
+
+    @app.post("/v1/memory/facts", dependencies=[Depends(require_auth)])
+    async def memory_create_fact(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            saved = await asyncio.to_thread(
+                rt.memory_hub.save_fact,
+                topic=str(payload.get("topic") or "general"),
+                fact=str(payload.get("fact") or ""),
+                scope=str(payload.get("scope") or "workspace"),
+                workspace_cwd=str(payload.get("workspace_cwd") or ""),
+                session_id=str(payload.get("session_id") or ""),
+                author_engine=str(payload.get("author_engine") or "studio"),
+                author_session_id=str(payload.get("author_session_id") or ""),
+                confidence=float(payload.get("confidence", 1.0)),
+                supersede_topic=bool(payload.get("supersede_topic", True)),
+            )
+            return {"ok": True, "fact": saved}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/memory/facts/{fact_id}", dependencies=[Depends(require_auth)])
+    async def memory_delete_fact(fact_id: int) -> dict[str, Any]:
+        deleted = await asyncio.to_thread(rt.memory_hub.delete_fact, fact_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Không tìm thấy fact.")
+        return {"ok": True, "deleted": fact_id}
+
+    @app.post("/v1/mcp/memory", dependencies=[Depends(require_auth)])
+    async def memory_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.memory_hub.handle_mcp_rpc, payload)
+
+    # --- Token & Speed Telemetry APIs ---
+
+    @app.get("/v1/sessions/{engine}/{session_id}/metrics", dependencies=[Depends(require_auth)])
+    async def session_metrics(
+        engine: EngineId,
+        session_id: str,
+        model: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        meta = rt.store.get_session(session_id) or {}
+        eff_model = model or str(meta.get("model") or "")
+        metrics = await asyncio.to_thread(
+            rt.telemetry.get_session_metrics,
+            session_id,
+            model=eff_model,
+            engine=engine,
+        )
+        return {"ok": True, "metrics": metrics}
+
+    @app.get("/v1/telemetry/system", dependencies=[Depends(require_auth)])
+    async def system_telemetry() -> dict[str, Any]:
+        avg_tps = await asyncio.to_thread(rt.telemetry.get_system_avg_tps)
+        return {"ok": True, "system_avg_tps": avg_tps}
+
+    # --- Live Browser & Agent CDP Screencast APIs (HQ AI Studio Right Tab) ---
+
+    @app.get("/v1/browser/status", dependencies=[Depends(require_auth)])
+    async def browser_status() -> dict[str, Any]:
+        return await rt.browser_bridge.get_status()
+
+    @app.post("/v1/browser/navigate", dependencies=[Depends(require_auth)])
+    async def browser_navigate(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await rt.browser_bridge.navigate(
+                action=str(payload.get("action") or "goto"),
+                url=str(payload.get("url") or ""),
+                tab_id=payload.get("tab_id"),
+                headless=bool(payload.get("headless", True)),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/v1/browser/input", dependencies=[Depends(require_auth)])
+    async def browser_input(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await rt.browser_bridge.send_input(payload)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.websocket("/v1/ws/browser/screencast")
+    async def ws_browser_screencast(websocket: WebSocket) -> None:
+        token = websocket.query_params.get("token", "").strip()
+        if not token:
+            auth = websocket.headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+        if _resolve_principal(token) is None:
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        tab_id = websocket.query_params.get("tab_id") or None
+        quality = int(websocket.query_params.get("quality") or 72)
+        try:
+            await rt.browser_bridge.stream_to_websocket(
+                websocket,
+                tab_id=tab_id,
+                quality=quality,
+            )
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+
+    # --- Studio Vault APIs: Skills, Plugins, Skill->Plugin Compiler & GitHub Repos (#2, #3, #4, #5) ---
+
+    @app.get("/v1/vault/skills", dependencies=[Depends(require_auth)])
+    async def vault_list_skills() -> dict[str, Any]:
+        skills = await asyncio.to_thread(rt.studio_vault.list_skills)
+        return {"ok": True, "skills": skills, "count": len(skills)}
+
+    @app.post("/v1/vault/skills", dependencies=[Depends(require_auth)])
+    async def vault_save_skill(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                rt.studio_vault.save_skill,
+                slug=str(payload.get("slug") or payload.get("name") or ""),
+                content=str(payload.get("content") or ""),
+                name=str(payload.get("name") or ""),
+                description=str(payload.get("description") or ""),
+                assigned_agents=payload.get("assigned_agents"),
+                script_name=str(payload.get("script_name") or ""),
+                script_content=str(payload.get("script_content") or ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/v1/vault/skills/{slug}/agents", dependencies=[Depends(require_auth)])
+    async def vault_set_skill_agents(slug: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            agents = payload.get("agents") if isinstance(payload.get("agents"), list) else []
+            return await asyncio.to_thread(rt.studio_vault.set_skill_agents, slug, agents)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)) from exc
+
+    @app.post("/v1/vault/skills/{slug}/compile-plugin", dependencies=[Depends(require_auth)])
+    async def vault_compile_skill_to_plugin(slug: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        try:
+            return await asyncio.to_thread(
+                rt.studio_vault.compile_skill_to_plugin,
+                slug,
+                plugin_id=str(body.get("plugin_id") or ""),
+                assigned_agents=body.get("assigned_agents"),
+                export_harness=bool(body.get("export_harness", True)),
+            )
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)) from exc
+
+    @app.get("/v1/vault/plugins", dependencies=[Depends(require_auth)])
+    async def vault_list_plugins() -> dict[str, Any]:
+        plugins = await asyncio.to_thread(rt.studio_vault.list_plugins)
+        return {"ok": True, "plugins": plugins, "count": len(plugins)}
+
+    @app.post("/v1/vault/plugins", dependencies=[Depends(require_auth)])
+    async def vault_save_plugin(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                rt.studio_vault.save_plugin,
+                plugin_id=str(payload.get("id") or payload.get("plugin_id") or payload.get("name") or ""),
+                name=str(payload.get("name") or ""),
+                description=str(payload.get("description") or ""),
+                tools=payload.get("tools"),
+                hooks=payload.get("hooks"),
+                enabled=bool(payload.get("enabled", True)),
+                derived_from_skill=str(payload.get("derived_from_skill") or ""),
+                script_name=str(payload.get("script_name") or ""),
+                script_content=str(payload.get("script_content") or ""),
+                assigned_agents=payload.get("assigned_agents"),
+                export_harness=bool(payload.get("export_harness", False)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/v1/vault/plugins/{plugin_id}/agents", dependencies=[Depends(require_auth)])
+    async def vault_set_plugin_agents(plugin_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            agents = payload.get("agents") if isinstance(payload.get("agents"), list) else []
+            return await asyncio.to_thread(rt.studio_vault.set_plugin_agents, plugin_id, agents)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)) from exc
+
+    @app.get("/v1/vault/repos", dependencies=[Depends(require_auth)])
+    async def vault_list_repos(
+        category: str | None = Query(default=None),
+        agent_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        repos = await asyncio.to_thread(rt.studio_vault.list_repos, category=category, agent_id=agent_id)
+        return {"ok": True, "repos": repos, "categories": list(REPO_CATEGORIES), "count": len(repos)}
+
+    @app.post("/v1/vault/repos", dependencies=[Depends(require_auth)])
+    async def vault_add_repo(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                rt.studio_vault.add_github_repo,
+                url=str(payload.get("url") or ""),
+                category=str(payload.get("category") or ""),
+                assigned_agents=payload.get("assigned_agents"),
+                local_source_path=payload.get("local_source_path"),
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/v1/vault/repos/{slug}/agents", dependencies=[Depends(require_auth)])
+    async def vault_set_repo_agents(slug: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            agents = payload.get("agents") if isinstance(payload.get("agents"), list) else []
+            return await asyncio.to_thread(rt.studio_vault.set_repo_agents, slug, agents)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)) from exc
+
+    @app.get("/v1/vault/repos/{slug}/search", dependencies=[Depends(require_auth)])
+    async def vault_search_repo(slug: str, query: str = Query(default=""), limit: int = Query(default=8, ge=1, le=30)) -> dict[str, Any]:
+        hits = await asyncio.to_thread(rt.studio_vault.search_repo, slug, query, limit)
+        return {"ok": True, "hits": hits}
+
+    @app.delete("/v1/vault/repos/{slug}", dependencies=[Depends(require_auth)])
+    async def vault_delete_repo(slug: str) -> dict[str, Any]:
+        deleted = await asyncio.to_thread(rt.studio_vault.delete_repo, slug)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Không tìm thấy repo.")
+        return {"ok": True, "deleted": slug}
+
+    @app.post("/v1/mcp/vault", dependencies=[Depends(require_auth)])
+    async def vault_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.studio_vault.handle_mcp_rpc, payload)
+
+    # --- Agent Roster (Auto-Discover + Custom Job Agents) & Multi-Agent Groups (#7, #8) ---
+
+    @app.get("/v1/studio/agents", dependencies=[Depends(require_auth)])
+    async def studio_list_agents() -> dict[str, Any]:
+        agents = await asyncio.to_thread(rt.agent_roster.list_agents)
+        return {"ok": True, "agents": agents, "count": len(agents)}
+
+    @app.post("/v1/studio/agents", dependencies=[Depends(require_auth)])
+    async def studio_create_agent(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.agent_roster.create_custom_agent, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/studio/agents/{slug}", dependencies=[Depends(require_auth)])
+    async def studio_delete_agent(slug: str) -> dict[str, Any]:
+        deleted = await asyncio.to_thread(rt.agent_roster.delete_custom_agent, slug)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Custom Agent.")
+        return {"ok": True, "deleted": slug}
+
+    @app.get("/v1/studio/agent-groups", dependencies=[Depends(require_auth)])
+    async def studio_list_agent_groups() -> dict[str, Any]:
+        groups = await asyncio.to_thread(rt.agent_roster.list_groups)
+        return {"ok": True, "groups": groups, "count": len(groups)}
+
+    @app.post("/v1/studio/agent-groups", dependencies=[Depends(require_auth)])
+    async def studio_save_agent_group(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.agent_roster.create_or_update_group, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/studio/agent-groups/{group_id}", dependencies=[Depends(require_auth)])
+    async def studio_get_agent_group(group_id: str) -> dict[str, Any]:
+        g = await asyncio.to_thread(rt.agent_roster.get_group, group_id)
+        if not g:
+            raise HTTPException(status_code=404, detail="Không tìm thấy nhóm Agent.")
+        return {"ok": True, "group": g}
+
+    @app.post("/v1/studio/agent-groups/{group_id}/messages", dependencies=[Depends(require_auth)])
+    async def studio_send_agent_group_message(group_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await rt.agent_roster.dispatch_group_message(
+                rt,
+                group_id,
+                text=str(payload.get("text") or ""),
+                sender_name=str(payload.get("sender_name") or "Bạn"),
+            )
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)) from exc
+
+    @app.delete("/v1/studio/agent-groups/{group_id}", dependencies=[Depends(require_auth)])
+    async def studio_delete_agent_group(group_id: str) -> dict[str, Any]:
+        deleted = await asyncio.to_thread(rt.agent_roster.delete_group, group_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Không tìm thấy nhóm Agent.")
+        return {"ok": True, "deleted": group_id}
+
+    # --- Unified Connections & Routines (Hermes + HQ Agent) (#9) ---
+
+    @app.get("/v1/studio/connections", dependencies=[Depends(require_auth)])
+    async def studio_list_connections() -> dict[str, Any]:
+        items = await asyncio.to_thread(rt.studio_ops.list_connections)
+        return {"ok": True, "connections": items, "count": len(items)}
+
+    @app.post("/v1/studio/connections", dependencies=[Depends(require_auth)])
+    async def studio_save_connection(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.studio_ops.save_connection, payload)
+
+    @app.get("/v1/studio/routines", dependencies=[Depends(require_auth)])
+    async def studio_list_routines() -> dict[str, Any]:
+        items = await asyncio.to_thread(rt.studio_ops.list_routines)
+        return {"ok": True, "routines": items, "count": len(items)}
+
+    @app.post("/v1/studio/routines", dependencies=[Depends(require_auth)])
+    async def studio_save_routine(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.studio_ops.save_routine, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/studio/routines/{routine_id}", dependencies=[Depends(require_auth)])
+    async def studio_delete_routine(routine_id: str, source: str = Query(default="hq")) -> dict[str, Any]:
+        deleted = await asyncio.to_thread(rt.studio_ops.delete_routine, routine_id, source=source)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Routine.")
+        return {"ok": True, "deleted": routine_id}
 
     return app
 

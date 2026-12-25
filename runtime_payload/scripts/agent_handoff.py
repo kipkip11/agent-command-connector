@@ -52,7 +52,7 @@ def main() -> int:
     args = parser.parse_args()
 
     gw_env = _read_gateway_env()
-    port = gw_env.get("GATEWAY_PORT") or gw_env.get("PORT") or "8787"
+    port = gw_env.get("GATEWAY_PORT") or gw_env.get("AGENT_GATEWAY_PORT") or gw_env.get("PORT") or "8765"
     base_url = (args.gateway_url or f"http://127.0.0.1:{port}").rstrip("/")
     token = os.environ.get("GATEWAY_API_TOKEN") or gw_env.get("GATEWAY_API_TOKEN") or gw_env.get("API_TOKEN") or ""
 
