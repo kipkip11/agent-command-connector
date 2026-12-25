@@ -118,6 +118,7 @@ class GatewayRuntime:
         self.relay_spoke: RelaySpokeClient | None = None
         self._global_subs: set[asyncio.Queue[dict[str, Any]]] = set()
         self._watch_task: asyncio.Task[None] | None = None
+        self._autoscan_task: asyncio.Task[None] | None = None
         self._recovery_task: asyncio.Task[None] | None = None
         self._last_disk_sig: tuple[int, ...] = ()
         self.bus.add_listener(self._on_bus_event)
@@ -362,6 +363,24 @@ class GatewayRuntime:
                     self.broadcast_global("sessions.updated", {"reason": "disk_change"})
 
         self._watch_task = asyncio.create_task(_loop())
+
+        if self._autoscan_task is None or self._autoscan_task.done():
+            async def _autoscan_loop() -> None:
+                while True:
+                    await asyncio.sleep(900.0)
+                    try:
+                        due = await asyncio.to_thread(self.studio_vault.is_autoscan_due)
+                        if due:
+                            res = await asyncio.to_thread(self.studio_vault.run_auto_scan, mode="scheduled")
+                            if res.get("added_count", 0) > 0:
+                                self.broadcast_global(
+                                    "vault.repos_updated",
+                                    {"reason": "autoscan", "added_count": res["added_count"], "message": res.get("message", "")},
+                                )
+                    except Exception:
+                        pass
+
+            self._autoscan_task = asyncio.create_task(_autoscan_loop())
 
     def adapter_for(self, engine: EngineId) -> Any:
         if engine == "antigravity":
@@ -3581,6 +3600,53 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             )
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/vault/repos/autoscan", dependencies=[Depends(require_auth)])
+    async def vault_get_autoscan() -> dict[str, Any]:
+        return {"ok": True, **(await asyncio.to_thread(rt.studio_vault.get_autoscan_config))}
+
+    @app.put("/v1/vault/repos/autoscan", dependencies=[Depends(require_auth)])
+    async def vault_save_autoscan(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            rt.studio_vault.save_autoscan_config,
+            enabled=payload.get("enabled"),
+            interval_hours=payload.get("interval_hours"),
+            categories=payload.get("categories") if isinstance(payload.get("categories"), list) else None,
+            min_stars=payload.get("min_stars"),
+            max_size_mb=payload.get("max_size_mb"),
+            max_new_per_scan=payload.get("max_new_per_scan"),
+            max_total_repos=payload.get("max_total_repos"),
+            assigned_agents=payload.get("assigned_agents") if isinstance(payload.get("assigned_agents"), list) else None,
+        )
+        return {"ok": True, **res}
+
+    @app.post("/v1/vault/repos/discover", dependencies=[Depends(require_auth)])
+    async def vault_discover_repos(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        items = await asyncio.to_thread(
+            rt.studio_vault.discover_github_repos,
+            categories=body.get("categories") if isinstance(body.get("categories"), list) else None,
+            min_stars=body.get("min_stars"),
+            max_size_mb=body.get("max_size_mb"),
+            limit=int(body.get("limit") or 20),
+            custom_query=str(body.get("query") or ""),
+        )
+        return {"ok": True, "candidates": items, "count": len(items)}
+
+    @app.post("/v1/vault/repos/autoscan/run", dependencies=[Depends(require_auth)])
+    async def vault_run_autoscan(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        res = await asyncio.to_thread(
+            rt.studio_vault.run_auto_scan,
+            categories=body.get("categories") if isinstance(body.get("categories"), list) else None,
+            max_new=body.get("max_new"),
+            assigned_agents=body.get("assigned_agents") if isinstance(body.get("assigned_agents"), list) else None,
+            custom_query=str(body.get("query") or ""),
+            mode="manual",
+        )
+        if res.get("added_count", 0) > 0:
+            rt.broadcast_global("vault.repos_updated", {"reason": "manual_autoscan", "added_count": res["added_count"]})
+        return res
 
     @app.put("/v1/vault/repos/{slug}/agents", dependencies=[Depends(require_auth)])
     async def vault_set_repo_agents(slug: str, payload: dict[str, Any]) -> dict[str, Any]:

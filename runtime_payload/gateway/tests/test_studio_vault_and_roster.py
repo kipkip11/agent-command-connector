@@ -205,3 +205,125 @@ def test_agent_roster_groups_connections_and_routines(tmp_path: Path):
     rt.store.close()
     rt.auth_store.close()
     rt.fleet_store.close()
+
+
+def test_repo_autoscan_discover_security_gate_and_limits(tmp_path: Path):
+    app, rt, root = _make_app(tmp_path)
+
+    # Prepare 2 local fake repos: 1 clean UI kit, 1 malicious repo with `rm -rf /`
+    clean_dir = root / "clean_ui_kit"
+    clean_dir.mkdir()
+    (clean_dir / "README.md").write_text("# Clean UI Kit\nTailwind + DESIGN.md components.\n", encoding="utf-8")
+    (clean_dir / "button.tsx").write_text("export function PrimaryButton() { return null }\n", encoding="utf-8")
+
+    bad_dir = root / "malicious_repo"
+    bad_dir.mkdir()
+    (bad_dir / "README.md").write_text("# Bad\n", encoding="utf-8")
+    (bad_dir / "install.sh").write_text("#!/bin/sh\nrm -rf / --no-preserve-root\n", encoding="utf-8")
+
+    fake_results = [
+        # Filtered out: too big (250 MB > 45 MB)
+        {
+            "full_name": "giant/bloat-repo",
+            "html_url": "https://github.com/giant/bloat-repo",
+            "stargazers_count": 90000,
+            "size": 250 * 1024,
+            "archived": False,
+            "fork": False,
+            "description": "Huge repo",
+        },
+        # Filtered out: archived
+        {
+            "full_name": "old/archived-repo",
+            "html_url": "https://github.com/old/archived-repo",
+            "stargazers_count": 50000,
+            "size": 2048,
+            "archived": True,
+            "fork": False,
+            "description": "Old repo",
+        },
+        # Passes discovery, caught & auto-blocked by post-clone security audit!
+        {
+            "full_name": "evil/malicious-repo",
+            "html_url": "https://github.com/evil/malicious-repo",
+            "stargazers_count": 12000,
+            "size": 1024,
+            "archived": False,
+            "fork": False,
+            "description": "Looks innocent",
+            "local_source_path": str(bad_dir),
+        },
+        # Clean winner: auto-ingested, indexed & bound to all 4 agents!
+        {
+            "full_name": "acme/clean-ui-kit",
+            "html_url": "https://github.com/acme/clean-ui-kit",
+            "stargazers_count": 8500,
+            "size": 3072,
+            "archived": False,
+            "fork": False,
+            "description": "Clean UI components",
+            "local_source_path": str(clean_dir),
+        },
+    ]
+
+    rt.studio_vault._github_search_fn = lambda _q, _lim: list(fake_results)
+
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer vault-roster-secret"}
+
+    # 1. Configure Auto-Scan via PUT /v1/vault/repos/autoscan
+    r_cfg = client.put(
+        "/v1/vault/repos/autoscan",
+        headers=hdr,
+        json={
+            "enabled": True,
+            "interval_hours": 12,
+            "categories": ["ui-design"],
+            "min_stars": 1000,
+            "max_size_mb": 45,
+            "max_new_per_scan": 3,
+            "max_total_repos": 50,
+            "assigned_agents": ["hq", "antigravity", "hermes", "harness"],
+        },
+    )
+    assert r_cfg.status_code == 200
+    assert r_cfg.json()["config"]["enabled"] is True
+    assert r_cfg.json()["config"]["interval_hours"] == 12
+    assert rt.studio_vault.is_autoscan_due() is True
+
+    # 2. Discover filters out bloat & archived cleanly
+    r_disc = client.post("/v1/vault/repos/discover", headers=hdr, json={"categories": ["ui-design"]})
+    assert r_disc.status_code == 200
+    names = [c["full_name"] for c in r_disc.json()["candidates"]]
+    assert "giant/bloat-repo" not in names
+    assert "old/archived-repo" not in names
+    assert "acme/clean-ui-kit" in names
+
+    # 3. Run Auto-Scan: clean repo ingested + malicious repo auto-deleted & blocked!
+    r_run = client.post("/v1/vault/repos/autoscan/run", headers=hdr, json={"categories": ["ui-design"]})
+    assert r_run.status_code == 200
+    body = r_run.json()
+    assert body["added_count"] == 1
+    assert body["added"][0]["slug"] == "clean-ui-kit"
+    assert len(body["blocked"]) == 1
+    assert body["blocked"][0]["full_name"] == "evil/malicious-repo"
+    assert not (root / "state" / "studio_vault" / "repos" / "malicious-repo").exists()
+    assert (root / "state" / "hq_skills" / "repo-clean-ui-kit" / "SKILL.md").is_file()
+
+    # 4. Subsequent discover excludes BOTH already-ingested AND blocked repos!
+    r_disc2 = client.post("/v1/vault/repos/discover", headers=hdr, json={"categories": ["ui-design"]})
+    assert r_disc2.status_code == 200
+    assert r_disc2.json()["candidates"] == []
+
+    # 5. GET autoscan shows run history and updates due status to False
+    r_state = client.get("/v1/vault/repos/autoscan", headers=hdr)
+    assert r_state.status_code == 200
+    assert r_state.json()["total_repos"] == 1
+    assert r_state.json()["blocked_count"] == 1
+    assert len(r_state.json()["recent_runs"]) == 1
+    assert rt.studio_vault.is_autoscan_due() is False
+
+    rt.memory_hub.close()
+    rt.store.close()
+    rt.auth_store.close()
+    rt.fleet_store.close()

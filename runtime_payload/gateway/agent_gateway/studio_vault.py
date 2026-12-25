@@ -7,9 +7,11 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ALL_CORE_AGENTS: tuple[str, ...] = ("hq", "hermes", "harness", "antigravity")
 
@@ -23,6 +25,17 @@ REPO_CATEGORIES: tuple[str, ...] = (
     "security-qa",
     "tools-cli",
 )
+
+AUTO_SCAN_CATEGORY_QUERIES: dict[str, tuple[str, int]] = {
+    "ui-design": ("design-system ui-ux", 300),
+    "mobile-flutter": ("flutter ui mobile", 300),
+    "ai-agents": ("mcp-server agent-skills", 500),
+    "scraping-data": ("web-scraping extraction", 800),
+    "backend-api": ("fastapi template backend", 1000),
+    "security-qa": ("security-audit code-review", 500),
+    "devops-infra": ("docker-compose devops", 1000),
+    "tools-cli": ("cli-tool developer-tools", 1000),
+}
 
 _SECURITY_RULES: list[tuple[re.Pattern[str], str, bool]] = [
     (re.compile(r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|~|\$HOME|\*)(\s|$|;|&&|\|)", re.I), "Destructive rm -rf detected", True),
@@ -119,8 +132,10 @@ class StudioVault:
         agents_skills_dir: Path | None = None,
         hermes_skills_dir: Path | None = None,
         claude_skills_dir: Path | None = None,
+        github_search_fn: Callable[[str, int], list[dict[str, Any]]] | None = None,
     ) -> None:
         self._state_dir = Path(state_dir)
+        self._github_search_fn = github_search_fn
         self.vault_dir = self._state_dir / "studio_vault"
         self.skills_dir = self.vault_dir / "skills"
         self.plugins_dir = self.vault_dir / "plugins"
@@ -199,6 +214,48 @@ class StudioVault:
                 )
             except sqlite3.OperationalError:
                 pass
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS repo_autoscan_config (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    interval_hours INTEGER NOT NULL DEFAULT 24,
+                    categories_json TEXT NOT NULL DEFAULT '[]',
+                    min_stars INTEGER NOT NULL DEFAULT 1000,
+                    max_size_mb INTEGER NOT NULL DEFAULT 45,
+                    max_new_per_scan INTEGER NOT NULL DEFAULT 3,
+                    max_total_repos INTEGER NOT NULL DEFAULT 60,
+                    assigned_agents_json TEXT NOT NULL DEFAULT '[]',
+                    last_run_at TEXT NOT NULL DEFAULT '',
+                    last_summary TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS repo_autoscan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    mode TEXT NOT NULL DEFAULT 'auto_ingest',
+                    discovered_count INTEGER NOT NULL DEFAULT 0,
+                    added_count INTEGER NOT NULL DEFAULT 0,
+                    skipped_count INTEGER NOT NULL DEFAULT 0,
+                    blocked_count INTEGER NOT NULL DEFAULT 0,
+                    added_slugs_json TEXT NOT NULL DEFAULT '[]',
+                    message TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS blocked_repos (
+                    full_name TEXT PRIMARY KEY,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
             self._schema_ready = True
         return conn
@@ -697,11 +754,27 @@ class StudioVault:
         if not clean_url and not local_source_path:
             raise ValueError("Cần URL GitHub hoặc đường dẫn local repo.")
 
-        # Derive clean slug from URL or folder name
-        tail = clean_url.rstrip("/").split("/")[-1] if clean_url else Path(local_source_path or "repo").name
+        # Derive clean slug from URL or folder name (avoid collisions for generic names like owner/skills)
+        generic_names = {
+            "skills", "servers", "ui", "cli", "sdk", "docs", "app", "api",
+            "core", "tools", "plugins", "templates", "examples", "samples",
+        }
+        parts = [p for p in clean_url.rstrip("/").split("/") if p]
+        tail = parts[-1] if parts else Path(local_source_path or "repo").name
         if tail.endswith(".git"):
             tail = tail[:-4]
-        slug = _slugify(tail)
+        owner = parts[-2] if len(parts) >= 2 and "github.com" in clean_url.lower() else ""
+        base_slug = _slugify(tail)
+        existing_rec = self.get_repo(base_slug)
+        same_url = bool(
+            existing_rec
+            and str(existing_rec.get("url") or "").rstrip("/").lower().removesuffix(".git")
+            == clean_url.rstrip("/").lower().removesuffix(".git")
+        )
+        if owner and (base_slug in generic_names or (existing_rec is not None and not same_url)):
+            slug = _slugify(f"{owner}-{tail}")
+        else:
+            slug = base_slug
         dest = self.repos_dir / slug
 
         if local_source_path:
@@ -1033,6 +1106,495 @@ class StudioVault:
                 return cur.rowcount > 0
             finally:
                 conn.close()
+
+    # ------------------------------------------------------------------
+    # 4B. GITHUB REPO AUTO-DISCOVERY & SCHEDULED AUTO-SCANNER (v2.17)
+    # ------------------------------------------------------------------
+
+    def _default_autoscan_config(self) -> dict[str, Any]:
+        return {
+            "enabled": False,
+            "interval_hours": 24,
+            "categories": list(REPO_CATEGORIES),
+            "min_stars": 1000,
+            "max_size_mb": 45,
+            "max_new_per_scan": 3,
+            "max_total_repos": 60,
+            "assigned_agents": list(ALL_CORE_AGENTS),
+            "last_run_at": "",
+            "last_summary": "",
+            "updated_at": "",
+        }
+
+    def get_autoscan_config(self) -> dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM repo_autoscan_config WHERE id = 1").fetchone()
+                runs = conn.execute(
+                    "SELECT * FROM repo_autoscan_runs ORDER BY id DESC LIMIT 10"
+                ).fetchall()
+                total_repos = int(conn.execute("SELECT COUNT(*) AS c FROM repos").fetchone()["c"])
+                blocked_count = int(conn.execute("SELECT COUNT(*) AS c FROM blocked_repos").fetchone()["c"])
+            finally:
+                conn.close()
+
+        cfg = self._default_autoscan_config()
+        if row:
+            try:
+                cats = json.loads(row["categories_json"] or "[]")
+            except Exception:
+                cats = list(REPO_CATEGORIES)
+            try:
+                agents = json.loads(row["assigned_agents_json"] or "[]")
+            except Exception:
+                agents = list(ALL_CORE_AGENTS)
+            cfg.update(
+                {
+                    "enabled": bool(row["enabled"]),
+                    "interval_hours": int(row["interval_hours"] or 24),
+                    "categories": [c for c in cats if c in REPO_CATEGORIES] or list(REPO_CATEGORIES),
+                    "min_stars": int(row["min_stars"] or 1000),
+                    "max_size_mb": int(row["max_size_mb"] or 45),
+                    "max_new_per_scan": int(row["max_new_per_scan"] or 3),
+                    "max_total_repos": int(row["max_total_repos"] or 60),
+                    "assigned_agents": [a for a in agents if a in ALL_CORE_AGENTS] or list(ALL_CORE_AGENTS),
+                    "last_run_at": str(row["last_run_at"] or ""),
+                    "last_summary": str(row["last_summary"] or ""),
+                    "updated_at": str(row["updated_at"] or ""),
+                }
+            )
+        recent_runs: list[dict[str, Any]] = []
+        for r in runs:
+            item = dict(r)
+            try:
+                item["added_slugs"] = json.loads(item.pop("added_slugs_json", "[]") or "[]")
+            except Exception:
+                item["added_slugs"] = []
+            recent_runs.append(item)
+        return {
+            "config": cfg,
+            "total_repos": total_repos,
+            "blocked_count": blocked_count,
+            "recent_runs": recent_runs,
+        }
+
+    def save_autoscan_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        interval_hours: int | None = None,
+        categories: list[str] | None = None,
+        min_stars: int | None = None,
+        max_size_mb: int | None = None,
+        max_new_per_scan: int | None = None,
+        max_total_repos: int | None = None,
+        assigned_agents: list[str] | None = None,
+    ) -> dict[str, Any]:
+        cur = self.get_autoscan_config()["config"]
+        if enabled is not None:
+            cur["enabled"] = bool(enabled)
+        if interval_hours is not None:
+            cur["interval_hours"] = max(1, min(720, int(interval_hours)))
+        if categories is not None:
+            valid_cats = [str(c).strip().lower() for c in categories if str(c).strip().lower() in REPO_CATEGORIES]
+            cur["categories"] = valid_cats or list(REPO_CATEGORIES)
+        if min_stars is not None:
+            cur["min_stars"] = max(50, min(500000, int(min_stars)))
+        if max_size_mb is not None:
+            cur["max_size_mb"] = max(5, min(250, int(max_size_mb)))
+        if max_new_per_scan is not None:
+            cur["max_new_per_scan"] = max(1, min(20, int(max_new_per_scan)))
+        if max_total_repos is not None:
+            cur["max_total_repos"] = max(10, min(200, int(max_total_repos)))
+        if assigned_agents is not None:
+            valid_agents = [str(a).strip().lower() for a in assigned_agents if str(a).strip().lower() in ALL_CORE_AGENTS]
+            cur["assigned_agents"] = valid_agents or list(ALL_CORE_AGENTS)
+
+        now = _utc_now()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO repo_autoscan_config (
+                        id, enabled, interval_hours, categories_json, min_stars, max_size_mb,
+                        max_new_per_scan, max_total_repos, assigned_agents_json,
+                        last_run_at, last_summary, updated_at
+                    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        enabled=excluded.enabled,
+                        interval_hours=excluded.interval_hours,
+                        categories_json=excluded.categories_json,
+                        min_stars=excluded.min_stars,
+                        max_size_mb=excluded.max_size_mb,
+                        max_new_per_scan=excluded.max_new_per_scan,
+                        max_total_repos=excluded.max_total_repos,
+                        assigned_agents_json=excluded.assigned_agents_json,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        1 if cur["enabled"] else 0,
+                        cur["interval_hours"],
+                        json.dumps(cur["categories"]),
+                        cur["min_stars"],
+                        cur["max_size_mb"],
+                        cur["max_new_per_scan"],
+                        cur["max_total_repos"],
+                        json.dumps(cur["assigned_agents"]),
+                        cur["last_run_at"],
+                        cur["last_summary"],
+                        now,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return self.get_autoscan_config()
+
+    def is_autoscan_due(self) -> bool:
+        cfg = self.get_autoscan_config()["config"]
+        if not cfg.get("enabled"):
+            return False
+        last = str(cfg.get("last_run_at") or "").strip()
+        if not last:
+            return True
+        try:
+            last_dt = datetime.fromisoformat(last.replace("Z", "+00:00"))
+            elapsed_hours = (datetime.now(timezone.utc) - last_dt).total_seconds() / 3600.0
+            return elapsed_hours >= float(cfg.get("interval_hours") or 24)
+        except Exception:
+            return True
+
+    def _search_github_candidates(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+        if self._github_search_fn is not None:
+            return self._github_search_fn(query, limit)
+
+        # Prefer authenticated `gh api` (5,000 req/hr, zero rate-limit friction on dev machines)
+        gh_bin = shutil.which("gh")
+        if gh_bin:
+            try:
+                proc = subprocess.run(
+                    [
+                        gh_bin,
+                        "api",
+                        "-X",
+                        "GET",
+                        "search/repositories",
+                        "-f",
+                        f"q={query}",
+                        "-f",
+                        "sort=stars",
+                        "-f",
+                        "order=desc",
+                        "-f",
+                        f"per_page={max(1, min(30, limit))}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=18,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    if isinstance(data, dict) and isinstance(data.get("items"), list):
+                        return data["items"]
+            except Exception:
+                pass
+
+        # Fallback: direct GitHub public REST Search API (stdlib urllib, zero dependencies)
+        try:
+            params = urllib.parse.urlencode(
+                {
+                    "q": query,
+                    "sort": "stars",
+                    "order": "desc",
+                    "per_page": str(max(1, min(30, limit))),
+                }
+            )
+            req = urllib.request.Request(
+                f"https://api.github.com/search/repositories?{params}",
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "HQ-AI-Studio-Vault/2.17",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, dict) and isinstance(data.get("items"), list):
+                    return data["items"]
+        except Exception:
+            pass
+        return []
+
+    def _audit_repo_directory(self, repo_dir: Path) -> tuple[str, list[str]]:
+        """Lightweight security scan on newly auto-cloned repos (README + top shell/python entrypoints)."""
+        findings: list[str] = []
+        high = False
+        scanned = 0
+        for root, dirs, files in os.walk(repo_dir):
+            dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".studio_index"}]
+            for fname in files:
+                low = fname.lower()
+                if not (low.endswith((".sh", ".bash", ".ps1", ".py")) or low in ("readme.md", "install.sh")):
+                    continue
+                fpath = Path(root) / fname
+                try:
+                    if fpath.stat().st_size > 120_000:
+                        continue
+                    txt = fpath.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    continue
+                risk, fnds = _audit_text(txt)
+                if risk == "high":
+                    high = True
+                    findings.extend(f"{fname}: {m}" for m in fnds)
+                scanned += 1
+                if scanned >= 40 or high:
+                    break
+            if scanned >= 40 or high:
+                break
+        return ("high" if high else ("warning" if findings else "safe")), findings[:6]
+
+    def discover_github_repos(
+        self,
+        *,
+        categories: list[str] | None = None,
+        min_stars: int | None = None,
+        max_size_mb: int | None = None,
+        limit: int = 20,
+        custom_query: str = "",
+    ) -> list[dict[str, Any]]:
+        """Discover high-signal, lightweight GitHub repos matching Studio Vault quality gates."""
+        cfg = self.get_autoscan_config()["config"]
+        eff_cats = [
+            c for c in (categories if categories else cfg["categories"]) if c in REPO_CATEGORIES
+        ] or list(REPO_CATEGORIES)
+        eff_min_stars = int(min_stars if min_stars is not None else cfg["min_stars"])
+        eff_max_mb = int(max_size_mb if max_size_mb is not None else cfg["max_size_mb"])
+
+        existing = self.list_repos()
+        existing_slugs = {str(r["slug"]).lower() for r in existing}
+        existing_urls = {str(r["url"]).rstrip("/").lower().removesuffix(".git") for r in existing}
+        with self._lock:
+            conn = self._connect()
+            try:
+                blocked = {
+                    str(r["full_name"]).lower()
+                    for r in conn.execute("SELECT full_name FROM blocked_repos").fetchall()
+                }
+            finally:
+                conn.close()
+
+        seen_full: set[str] = set()
+        candidates: list[dict[str, Any]] = []
+
+        max_kb = max(1024, eff_max_mb * 1024)
+        query_plan: list[tuple[str, str, int]] = []
+        if custom_query.strip():
+            q_stars = max(50, eff_min_stars)
+            query_plan.append(
+                ("", f"{custom_query.strip()} stars:>={q_stars} size:<={max_kb} archived:false fork:false", min(20, limit))
+            )
+        else:
+            per_cat_limit = max(4, min(10, (limit // max(1, len(eff_cats))) + 3))
+            for cat in eff_cats:
+                base_q, niche_floor = AUTO_SCAN_CATEGORY_QUERIES.get(cat, (cat, eff_min_stars))
+                cat_min = min(eff_min_stars, niche_floor) if cat in ("ui-design", "mobile-flutter") else eff_min_stars
+                query_plan.append(
+                    (cat, f"{base_q} stars:>={cat_min} size:<={max_kb} archived:false fork:false", per_cat_limit)
+                )
+
+        for cat_hint, q_str, fetch_n in query_plan:
+            raw_items = self._search_github_candidates(q_str, limit=fetch_n if not custom_query.strip() else min(20, limit))
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                full_name = str(item.get("full_name") or "").strip()
+                html_url = str(item.get("html_url") or (f"https://github.com/{full_name}" if full_name else "")).strip()
+                if not full_name or not html_url:
+                    continue
+                fn_low = full_name.lower()
+                if fn_low in seen_full or fn_low in blocked:
+                    continue
+                if bool(item.get("archived")) or bool(item.get("fork")):
+                    continue
+                stars = int(item.get("stargazers_count") or 0)
+                size_kb = int(item.get("size") or 0)
+                size_mb = round(size_kb / 1024.0, 1)
+                if size_mb > eff_max_mb:
+                    continue
+                min_req = min(eff_min_stars, 300) if cat_hint in ("ui-design", "mobile-flutter") else eff_min_stars
+                if stars < min_req:
+                    continue
+                tail = html_url.rstrip("/").split("/")[-1].removesuffix(".git")
+                try:
+                    slug = _slugify(tail)
+                except ValueError:
+                    continue
+                already = (
+                    slug in existing_slugs
+                    or html_url.rstrip("/").lower().removesuffix(".git") in existing_urls
+                )
+                if already:
+                    continue
+                seen_full.add(fn_low)
+                desc = str(item.get("description") or "").strip()
+                inferred_cat = cat_hint or _infer_repo_category(slug, desc, [])
+                candidates.append(
+                    {
+                        "full_name": full_name,
+                        "slug": slug,
+                        "url": html_url,
+                        "category": inferred_cat,
+                        "stars": stars,
+                        "size_mb": size_mb,
+                        "language": str(item.get("language") or ""),
+                        "description": desc[:240],
+                        "pushed_at": str(item.get("pushed_at") or ""),
+                        "local_source_path": item.get("local_source_path"),
+                    }
+                )
+
+        # Rank by high stars + compact footprint (bonus for ultra-lightweight repos)
+        candidates.sort(key=lambda x: (int(x["stars"]), -float(x["size_mb"])), reverse=True)
+        return candidates[: max(1, min(40, int(limit)))]
+
+    def run_auto_scan(
+        self,
+        *,
+        categories: list[str] | None = None,
+        max_new: int | None = None,
+        assigned_agents: list[str] | None = None,
+        custom_query: str = "",
+        mode: str = "auto_ingest",
+    ) -> dict[str, Any]:
+        """Automatically discover top lightweight repos, security-audit, shallow-clone, 3-tier index & bind to agents."""
+        state = self.get_autoscan_config()
+        cfg = state["config"]
+        current_total = int(state["total_repos"])
+        cap = int(cfg["max_total_repos"])
+        slots_left = max(0, cap - current_total)
+        target_new = min(slots_left, int(max_new if max_new is not None else cfg["max_new_per_scan"]))
+        eff_agents = assigned_agents if assigned_agents is not None else list(cfg["assigned_agents"])
+
+        added: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        blocked: list[dict[str, Any]] = []
+        discovered: list[dict[str, Any]] = []
+
+        if slots_left <= 0:
+            msg = f"Kho Repo đã đạt trần cấu hình ({current_total}/{cap} repo). Tăng giới hạn nếu muốn nạp thêm."
+        else:
+            discovered = self.discover_github_repos(
+                categories=categories,
+                limit=max(12, target_new * 4),
+                custom_query=custom_query,
+            )
+            for cand in discovered:
+                if len(added) >= target_new:
+                    break
+                try:
+                    res = self.add_github_repo(
+                        url=str(cand["url"]),
+                        category=str(cand["category"]),
+                        assigned_agents=eff_agents,
+                        local_source_path=cand.get("local_source_path"),
+                    )
+                    repo_rec = res.get("repo") or {}
+                    slug = str(repo_rec.get("slug") or cand["slug"])
+                    local_dir = Path(str(repo_rec.get("local_path") or (self.repos_dir / slug)))
+                    risk, findings = self._audit_repo_directory(local_dir)
+                    if risk == "high":
+                        self.delete_repo(slug)
+                        reason = "; ".join(findings) or "High-risk command detected"
+                        with self._lock:
+                            conn = self._connect()
+                            try:
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO blocked_repos (full_name, reason, created_at) VALUES (?, ?, ?)",
+                                    (str(cand["full_name"]).lower(), reason, _utc_now()),
+                                )
+                                conn.commit()
+                            finally:
+                                conn.close()
+                        blocked.append({"full_name": cand["full_name"], "reason": reason})
+                        continue
+                    added.append(repo_rec)
+                except Exception as exc:
+                    skipped.append(f"{cand['full_name']}: {str(exc)[:120]}")
+
+            msg = (
+                f"Quét xong {len(discovered)} ứng viên đạt chuẩn: đã tự nạp {len(added)} repo mới"
+                + (f", chặn {len(blocked)} repo rủi ro bảo mật" if blocked else "")
+                + (f", bỏ qua {len(skipped)}" if skipped else "")
+                + "."
+            )
+
+        now = _utc_now()
+        added_slugs = [str(r.get("slug") or "") for r in added if r.get("slug")]
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO repo_autoscan_runs (
+                        mode, discovered_count, added_count, skipped_count, blocked_count,
+                        added_slugs_json, message, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mode,
+                        len(discovered),
+                        len(added),
+                        len(skipped),
+                        len(blocked),
+                        json.dumps(added_slugs),
+                        msg,
+                        now,
+                    ),
+                )
+                # Ensure config row exists then update last_run_at & last_summary
+                conn.execute(
+                    """
+                    INSERT INTO repo_autoscan_config (
+                        id, enabled, interval_hours, categories_json, min_stars, max_size_mb,
+                        max_new_per_scan, max_total_repos, assigned_agents_json,
+                        last_run_at, last_summary, updated_at
+                    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        last_run_at=excluded.last_run_at,
+                        last_summary=excluded.last_summary,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        1 if cfg["enabled"] else 0,
+                        cfg["interval_hours"],
+                        json.dumps(cfg["categories"]),
+                        cfg["min_stars"],
+                        cfg["max_size_mb"],
+                        cfg["max_new_per_scan"],
+                        cfg["max_total_repos"],
+                        json.dumps(cfg["assigned_agents"]),
+                        now,
+                        msg,
+                        now,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {
+            "ok": True,
+            "discovered_count": len(discovered),
+            "added": added,
+            "added_count": len(added),
+            "skipped": skipped,
+            "blocked": blocked,
+            "total_repos": current_total + len(added),
+            "message": msg,
+        }
 
     # ------------------------------------------------------------------
     # 5. UNIFIED STUDIO VAULT MCP JSON-RPC 2.0 HANDLER (/v1/mcp/vault)
