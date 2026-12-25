@@ -181,6 +181,15 @@ class HermesAdapter:
         self._offline_until = 0.0
         self._offline_detail = ""
         self._status_cache = None
+        if self._acp_fallback is not None and self._acp_fallback._client.is_running:
+            try:
+                await self._acp_fallback.reconnect()
+            except Exception:
+                pass
+
+    async def refresh_after_provider_sync(self) -> None:
+        """Reloads ~/.hermes/.env keys, refreshes cached config.yaml models, and resets headless ACP if active."""
+        await self.reconnect()
 
     def _api_key_for_profile(self, profile: str | None) -> str:
         if profile and profile != "default":

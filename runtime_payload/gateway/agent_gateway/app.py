@@ -735,6 +735,12 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.runtime = rt
+        # Auto-heal & sync Unified Multi-LLM Providers across HQ + Hermes + Harness on startup (best-effort)
+        try:
+            await asyncio.to_thread(rt.hq.sync_providers_to_all_agents)
+            await rt.harness.refresh_after_provider_sync()
+        except Exception:
+            pass
         rt.start_watchers()
         rt.hub_poller.start()
         rt.antigravity._schedule_prewarm()
@@ -1411,14 +1417,29 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     @app.put("/v1/hq-agent/config", dependencies=[Depends(require_admin)])
     async def update_hq_agent_config(payload: dict[str, Any]) -> dict[str, Any]:
         updated = await asyncio.to_thread(rt.hq.update_config, payload)
-        rt.broadcast_global("engines.updated", {"engine": "hq"})
+        await rt.hermes.refresh_after_provider_sync()
+        await rt.harness.refresh_after_provider_sync()
+        for eng in ("hq", "hermes", "harness"):
+            rt.broadcast_global("engines.updated", {"engine": eng})
         return updated
 
     @app.post("/v1/hq-agent/import-hermes", dependencies=[Depends(require_admin)])
     async def import_hq_agent_from_hermes() -> dict[str, Any]:
         res = await asyncio.to_thread(rt.hq.import_from_hermes)
-        rt.broadcast_global("engines.updated", {"engine": "hq"})
+        await rt.hermes.refresh_after_provider_sync()
+        await rt.harness.refresh_after_provider_sync()
+        for eng in ("hq", "hermes", "harness"):
+            rt.broadcast_global("engines.updated", {"engine": eng})
         return res
+
+    @app.post("/v1/providers/sync-all", dependencies=[Depends(require_admin)])
+    async def sync_all_agent_providers() -> dict[str, Any]:
+        report = await asyncio.to_thread(rt.hq.sync_providers_to_all_agents)
+        await rt.hermes.refresh_after_provider_sync()
+        await rt.harness.refresh_after_provider_sync()
+        for eng in ("hq", "hermes", "harness"):
+            rt.broadcast_global("engines.updated", {"engine": eng})
+        return {"ok": True, "sync": report}
 
     @app.post("/v1/hq-agent/providers/test", dependencies=[Depends(require_admin)])
     async def test_hq_agent_provider(payload: dict[str, Any]) -> dict[str, Any]:

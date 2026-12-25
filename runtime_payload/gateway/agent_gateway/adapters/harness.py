@@ -9,6 +9,7 @@ from typing import Any
 from ..acp_client import AcpAdapterBase
 from ..config import GatewayConfig
 from ..models import EngineQuotaSummary, EngineStatus, ModelOption
+from ..provider_sync import load_harness_provider_env
 
 
 def _ms_to_iso(raw: Any) -> str:
@@ -60,6 +61,7 @@ class HarnessAdapter(AcpAdapterBase):
             config.harness_cmd,
             bus,
             auth_method_id="default",
+            env_overrides=load_harness_provider_env(config.state_dir, config.hermes_home),
             approval_decider=config.should_auto_approve,
             memory_hub=memory_hub,
         )
@@ -162,6 +164,26 @@ class HarnessAdapter(AcpAdapterBase):
             if m.id not in seen:
                 merged.append(m)
         return merged
+
+    async def refresh_after_provider_sync(self) -> None:
+        """Reloads synced provider env vars + cordis.patch.yml models and restarts Harness ACP cleanly."""
+        fresh_env = await asyncio.to_thread(
+            load_harness_provider_env, self._config.state_dir, self._config.hermes_home
+        )
+        self._client._env_overrides = dict(fresh_env)
+        self._has_live_models = False
+        self._cached_models = await asyncio.to_thread(self._merge_patch_models)
+        if self._client.is_running:
+            await self.reconnect()
+
+    async def reconnect(self) -> None:
+        fresh_env = await asyncio.to_thread(
+            load_harness_provider_env, self._config.state_dir, self._config.hermes_home
+        )
+        self._client._env_overrides = dict(fresh_env)
+        self._has_live_models = False
+        self._cached_models = await asyncio.to_thread(self._merge_patch_models)
+        await super().reconnect()
 
     async def get_status(self) -> EngineStatus:
         if not self._has_live_models:

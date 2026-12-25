@@ -14,6 +14,7 @@ import httpx
 from ..acp_client import AcpAdapterBase
 from ..config import GatewayConfig, _parse_env_file
 from ..models import EngineQuotaSummary, EngineStatus, ModelOption, QuotaBucket, QuotaGroup
+from ..provider_sync import sync_all_agents_from_hq
 
 DEFAULT_SYSTEM_PROMPT = (
     "Bạn là HQ Agent — trợ lý AI kỹ thuật tự trị chạy bằng Rust thuần trong hệ sinh thái HQ AI Studio.\n"
@@ -64,6 +65,30 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
         "default_model": "gemini-2.5-pro",
         "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+    },
+    {
+        "id": "groq",
+        "name": "Groq Cloud (Ultra-Fast)",
+        "kind": "openai_compat",
+        "base_url": "https://api.groq.com/openai/v1",
+        "default_model": "llama-3.3-70b-versatile",
+        "models": ["llama-3.3-70b-versatile", "qwen/qwen3-32b"],
+    },
+    {
+        "id": "xai",
+        "name": "xAI Grok",
+        "kind": "openai_compat",
+        "base_url": "https://api.x.ai/v1",
+        "default_model": "grok-3",
+        "models": ["grok-3", "grok-3-mini"],
+    },
+    {
+        "id": "together",
+        "name": "Together AI",
+        "kind": "openai_compat",
+        "base_url": "https://api.together.xyz/v1",
+        "default_model": "Qwen/Qwen3-235B-A22B-fp8-tput",
+        "models": ["Qwen/Qwen3-235B-A22B-fp8-tput", "meta-llama/Llama-3.3-70B-Instruct-Turbo"],
     },
     {
         "id": "ollama",
@@ -474,23 +499,65 @@ class HqAgentAdapter(AcpAdapterBase):
                 "cdp_port": port,
             }
 
-        # Ensure active_provider_id and active_model stay valid
+        # Ensure active_provider_id and active_model stay valid (including stale provider prefix!)
         providers = current.get("providers") or []
         if providers:
             ids = {str(p.get("id") or "") for p in providers}
             if current.get("active_provider_id") not in ids:
-                first_en = next((p for p in providers if p.get("enabled", True)), providers[0])
+                first_en = next(
+                    (p for p in providers if p.get("enabled", True) and str(p.get("api_key") or "").strip()),
+                    next((p for p in providers if p.get("enabled", True)), providers[0]),
+                )
                 current["active_provider_id"] = str(first_en.get("id") or "")
-            if not current.get("active_model") or "::" not in str(current.get("active_model")):
+            am = str(current.get("active_model") or "").strip()
+            am_valid = False
+            if "::" in am:
+                am_pid, am_mid = am.split("::", 1)
+                am_valid = am_pid.strip() in ids and bool(am_mid.strip())
+            if not am_valid:
                 ap = next((p for p in providers if p.get("id") == current["active_provider_id"]), providers[0])
                 dm = str(ap.get("default_model") or (ap.get("models") or ["gpt-4.1-mini"])[0])
                 current["active_model"] = f"{ap['id']}::{dm}"
 
         self._save_raw_config_sync(current)
-        return self.get_public_config()
+        sync_report: dict[str, Any] = {}
+        try:
+            sync_report = sync_all_agents_from_hq(self._config, current)
+        except Exception:
+            sync_report = {}
+        pub = self.get_public_config()
+        if sync_report:
+            pub["provider_sync"] = sync_report
+        return pub
 
-    def import_from_hermes(self) -> dict[str, Any]:
-        """Auto-imports custom OpenAI-compatible providers from ~/.hermes/config.yaml + .env if present."""
+    def sync_providers_to_all_agents(self) -> dict[str, Any]:
+        """Auto-heals stale active_model/missing Hermes key_env & syncs providers to HQ + Hermes + Harness."""
+        self.import_from_hermes(auto_heal_only=True)
+        current = self._load_raw_config_sync()
+        # Self-heal stale active_model prefix
+        providers = [p for p in (current.get("providers") or []) if isinstance(p, dict)]
+        if providers:
+            ids = {str(p.get("id") or "") for p in providers}
+            dirty = False
+            if current.get("active_provider_id") not in ids:
+                pick = next(
+                    (p for p in providers if p.get("enabled", True) and str(p.get("api_key") or "").strip()),
+                    providers[0],
+                )
+                current["active_provider_id"] = str(pick.get("id") or "")
+                dirty = True
+            am = str(current.get("active_model") or "").strip()
+            if "::" not in am or am.split("::", 1)[0].strip() not in ids or not am.split("::", 1)[1].strip():
+                ap = next((p for p in providers if p.get("id") == current["active_provider_id"]), providers[0])
+                dm = str(ap.get("default_model") or (ap.get("models") or ["gpt-4.1-mini"])[0])
+                current["active_model"] = f"{ap['id']}::{dm}"
+                dirty = True
+            if dirty:
+                self._save_raw_config_sync(current)
+        return sync_all_agents_from_hq(self._config, current)
+
+    def import_from_hermes(self, *, auto_heal_only: bool = False) -> dict[str, Any]:
+        """Auto-imports custom OpenAI-compatible providers from ~/.hermes/config.yaml + .env (reading key_env!)."""
         hermes_home = self._config.hermes_home
         yaml_path = hermes_home / "config.yaml"
         env_map = _parse_env_file(hermes_home / ".env")
@@ -512,6 +579,16 @@ class HqAgentAdapter(AcpAdapterBase):
                         continue
                     name = str(cp.get("name") or f"Hermes Provider {idx + 1}").strip()
                     key = str(cp.get("api_key") or "").strip()
+                    key_env = str(cp.get("key_env") or "").strip()
+                    if not key and key_env:
+                        key = (env_map.get(key_env, "") or os.environ.get(key_env, "")).strip()
+                    if not key:
+                        # Try matching any HERMES_CUSTOM_*_API_KEY env var by host slug
+                        host_slug = re.sub(r"[^a-z0-9]+", "_", burl.split("://")[-1].split("/")[0].lower()).strip("_")
+                        for ek, ev in env_map.items():
+                            if ev.strip() and ek.upper().endswith("_API_KEY") and host_slug and host_slug in ek.lower():
+                                key = ev.strip()
+                                break
                     if not key:
                         if "deepseek" in burl.lower() or "trungdung" in burl.lower():
                             key = env_map.get("DEEPSEEK_API_KEY", "") or env_map.get("OPENAI_API_KEY", "")
@@ -543,23 +620,53 @@ class HqAgentAdapter(AcpAdapterBase):
                     )
 
         current = self._load_raw_config_sync()
-        existing_urls = {
-            str(p.get("base_url") or "").strip().rstrip("/").lower()
-            for p in (current.get("providers") or [])
-            if isinstance(p, dict)
-        }
+        existing_by_url: dict[str, dict[str, Any]] = {}
+        for p in current.get("providers") or []:
+            if isinstance(p, dict):
+                uk = str(p.get("base_url") or "").strip().rstrip("/").lower()
+                if uk:
+                    existing_by_url[uk] = p
+
         added = 0
+        updated_keys = 0
         for item in imported:
-            if item["base_url"].lower() not in existing_urls:
-                current.setdefault("providers", []).insert(0, item)
-                existing_urls.add(item["base_url"].lower())
-                added += 1
-        if added > 0 and imported:
-            first = imported[0]
-            current["active_provider_id"] = first["id"]
-            current["active_model"] = f"{first['id']}::{first['default_model']}"
+            uk = item["base_url"].lower()
+            existing = existing_by_url.get(uk)
+            if existing is None:
+                if not auto_heal_only or not (current.get("providers") or []):
+                    current.setdefault("providers", []).insert(0, item)
+                    existing_by_url[uk] = item
+                    added += 1
+            else:
+                # CRITICAL FIX: Backfill missing API key on existing provider matched by base_url!
+                if not str(existing.get("api_key") or "").strip() and item["api_key"]:
+                    existing["api_key"] = item["api_key"]
+                    updated_keys += 1
+                # Merge newly discovered models without losing existing ones
+                ex_models = [str(m).strip() for m in (existing.get("models") or []) if str(m).strip()]
+                for m in item["models"]:
+                    if m not in ex_models:
+                        ex_models.append(m)
+                if ex_models:
+                    existing["models"] = ex_models
+
+        if added > 0 or updated_keys > 0:
+            if added > 0 and imported:
+                first = next((i for i in imported if i["api_key"]), imported[0])
+                current["active_provider_id"] = first["id"]
+                current["active_model"] = f"{first['id']}::{first['default_model']}"
             self._save_raw_config_sync(current)
-        return {"ok": True, "imported_count": added, "config": self.get_public_config()}
+            if not auto_heal_only:
+                try:
+                    sync_all_agents_from_hq(self._config, current)
+                except Exception:
+                    pass
+        return {
+            "ok": True,
+            "imported_count": added,
+            "updated_keys_count": updated_keys,
+            "config": self.get_public_config(),
+        }
 
     def _resolve_provider_credentials(self, payload: dict[str, Any]) -> tuple[str, str, str, dict[str, str]]:
         kind = str(payload.get("kind") or "openai_compat").strip().lower()
