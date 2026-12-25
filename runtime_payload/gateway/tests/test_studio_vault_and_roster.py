@@ -327,3 +327,92 @@ def test_repo_autoscan_discover_security_gate_and_limits(tmp_path: Path):
     rt.store.close()
     rt.auth_store.close()
     rt.fleet_store.close()
+
+
+def test_auto_compile_skill_to_plugin_and_4agent_mcp_sync(tmp_path: Path):
+    import json
+
+    app, rt, root = _make_app(tmp_path)
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer vault-roster-secret"}
+
+    # Seed existing MCP configs so we verify non-destructive merge!
+    gem_cfg_dir = root / "gemini_cfg"
+    gem_cfg_dir.mkdir(parents=True)
+    (gem_cfg_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"existing-mcp": {"serverUrl": "http://127.0.0.1:9010/mcp"}}}),
+        encoding="utf-8",
+    )
+    (root / "hermes" / "config.yaml").write_text(
+        "mcp_servers:\n  existing_hermes:\n    url: http://127.0.0.1:9210/mcp\n",
+        encoding="utf-8",
+    )
+
+    # 1. Auto-compile is ON by default -> saving a skill AUTOMATICALLY creates its Universal Plugin!
+    r_set = client.get("/v1/vault/settings", headers=hdr)
+    assert r_set.status_code == 200
+    assert r_set.json()["auto_compile_skills_to_plugins"] is True
+
+    r_sk = client.post(
+        "/v1/vault/skills",
+        headers=hdr,
+        json={
+            "slug": "auto-csv-helper",
+            "name": "Auto CSV Helper",
+            "description": "Tự động phân tích CSV nhanh",
+            "content": "# Auto CSV Helper\nPhân tích CSV.\n",
+            "script_name": "run_csv.py",
+            "script_content": "print('CSV_PLUGIN_AUTO_OK')\n",
+            "assigned_agents": ["hq", "hermes", "harness", "antigravity"],
+        },
+    )
+    assert r_sk.status_code == 200
+    assert r_sk.json()["auto_compiled_plugin"] == "skill-auto-csv-helper"
+    assert (root / "state" / "studio_vault" / "plugins" / "skill-auto-csv-helper" / "plugin.json").is_file()
+    assert (root / "state" / "hq_plugins" / "skill-auto-csv-helper" / "plugin.json").is_file()
+    assert (root / "state" / "studio_vault" / "plugins" / "skill-auto-csv-helper" / "harness-bundle" / "package.json").is_file()
+
+    # 2. Batch sync skips unchanged skills (and ignores `repo-*` pointer skills!)
+    (root / "agy_skills" / "repo-demo-skip").mkdir(parents=True)
+    (root / "agy_skills" / "repo-demo-skip" / "SKILL.md").write_text("---\nname: repo-demo-skip\n---\npointer\n", encoding="utf-8")
+    (root / "agy_skills" / "design-helper").mkdir(parents=True)
+    (root / "agy_skills" / "design-helper" / "SKILL.md").write_text("---\nname: design-helper\ndescription: Helper\n---\n# Guide\n", encoding="utf-8")
+
+    r_batch = client.post("/v1/vault/skills/auto-compile-all", headers=hdr, json={})
+    assert r_batch.status_code == 200
+    b = r_batch.json()
+    assert "skill-design-helper" in b["compiled_plugins"]
+    assert "skill-repo-demo-skip" not in b["compiled_plugins"]
+    assert b["skipped_unchanged"] >= 1
+
+    # 3. 4-Agent MCP Auto-Wiring preserves existing servers & adds `hq-studio-vault` to all 4 engines!
+    sync_res = rt.studio_vault.sync_vault_mcp_to_all_agents(
+        gateway_port=8765,
+        api_token="vault-roster-secret",
+        hermes_home=root / "hermes",
+        gemini_config_dir=gem_cfg_dir,
+        dsh_home=root / "dsh",
+    )
+    assert sync_res["agents"]["hq"]["ok"] is True
+    assert sync_res["agents"]["hermes"]["ok"] is True
+    assert sync_res["agents"]["antigravity"]["ok"] is True
+    assert sync_res["agents"]["harness"]["ok"] is True
+
+    # Verify non-destructive merge on Antigravity & Hermes & HQ
+    agy_doc = json.loads((gem_cfg_dir / "mcp_config.json").read_text(encoding="utf-8"))
+    assert "existing-mcp" in agy_doc["mcpServers"]
+    assert agy_doc["mcpServers"]["hq-studio-vault"]["serverUrl"] == "http://127.0.0.1:8765/v1/mcp/vault"
+
+    hq_doc = json.loads((root / "state" / "hq_agent.json").read_text(encoding="utf-8"))
+    assert any(s["id"] == "hq-studio-vault" and s["transport"] == "http" for s in hq_doc["mcp_servers"])
+
+    hermes_txt = (root / "hermes" / "config.yaml").read_text(encoding="utf-8")
+    assert "existing_hermes" in hermes_txt and "hq_studio_vault" in hermes_txt
+
+    assert (root / "dsh" / "profiles" / "acp" / "hq_vault_mcp.json").is_file()
+    assert (root / "claude_skills" / "hq-studio-vault-bridge" / "SKILL.md").is_file()
+
+    rt.memory_hub.close()
+    rt.store.close()
+    rt.auth_store.close()
+    rt.fleet_store.close()

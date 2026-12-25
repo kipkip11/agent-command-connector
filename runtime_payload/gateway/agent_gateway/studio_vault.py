@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -256,6 +257,25 @@ class StudioVault:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS vault_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS skill_compile_cache (
+                    slug TEXT PRIMARY KEY,
+                    source_hash TEXT NOT NULL,
+                    plugin_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
             self._schema_ready = True
         return conn
@@ -371,7 +391,24 @@ class StudioVault:
 
         targets = assigned_agents if assigned_agents is not None else list(ALL_CORE_AGENTS)
         self.set_skill_agents(clean_slug, targets)
-        return {"ok": True, "slug": clean_slug, "risk_level": risk, "assigned_agents": targets}
+        auto_pid = ""
+        if self.is_auto_compile_enabled() and not clean_slug.startswith("repo-"):
+            try:
+                comp = self.compile_skill_to_plugin(
+                    clean_slug,
+                    assigned_agents=targets,
+                    export_harness=True,
+                )
+                auto_pid = str((comp.get("plugin") or {}).get("id") or "")
+            except Exception:
+                auto_pid = ""
+        return {
+            "ok": True,
+            "slug": clean_slug,
+            "risk_level": risk,
+            "assigned_agents": targets,
+            "auto_compiled_plugin": auto_pid,
+        }
 
     def set_skill_agents(self, slug: str, agents: list[str]) -> dict[str, Any]:
         clean_slug = _slugify(slug)
@@ -411,6 +448,20 @@ class StudioVault:
                 conn.commit()
             finally:
                 conn.close()
+
+        if self.is_auto_compile_enabled() and not clean_slug.startswith("repo-"):
+            try:
+                target_pid = _slugify(f"skill-{clean_slug}")
+                if target_pid in self._discover_plugin_dirs():
+                    self.set_plugin_agents(target_pid, sorted(wanted))
+                elif wanted:
+                    self.compile_skill_to_plugin(
+                        clean_slug,
+                        assigned_agents=sorted(wanted),
+                        export_harness=True,
+                    )
+            except Exception:
+                pass
         return {"ok": True, "slug": clean_slug, "assigned_agents": sorted(wanted)}
 
     # ------------------------------------------------------------------
@@ -705,7 +756,425 @@ class StudioVault:
         )
         res["compiled_from_skill"] = clean_slug
         res["mode"] = "executable_script" if detected_script else "workflow_playbook"
+        try:
+            src_hash = self._skill_content_hash(sdir)
+            with self._lock:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO skill_compile_cache (slug, source_hash, plugin_id, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(slug) DO UPDATE SET
+                            source_hash=excluded.source_hash,
+                            plugin_id=excluded.plugin_id,
+                            updated_at=excluded.updated_at
+                        """,
+                        (clean_slug, src_hash, target_pid, _utc_now()),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+        except Exception:
+            pass
         return res
+
+    # ------------------------------------------------------------------
+    # 3B. AUTO-COMPILE SKILL -> PLUGIN ENGINE & 4-AGENT MCP AUTO-WIRING (v2.18)
+    # ------------------------------------------------------------------
+
+    def is_auto_compile_enabled(self) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT value FROM vault_settings WHERE key = 'auto_compile_skills_to_plugins'"
+                ).fetchone()
+            finally:
+                conn.close()
+        if not row:
+            return True  # Enabled by default per Studio Vault v2.18
+        return str(row["value"]).strip().lower() not in ("0", "false", "no", "off")
+
+    def get_vault_settings(self) -> dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT key, value FROM vault_settings").fetchall()
+                cached_count = int(conn.execute("SELECT COUNT(*) AS c FROM skill_compile_cache").fetchone()["c"])
+            finally:
+                conn.close()
+        kv = {str(r["key"]): str(r["value"]) for r in rows}
+        auto_compile = kv.get("auto_compile_skills_to_plugins", "true").strip().lower() not in ("0", "false", "no", "off")
+        return {
+            "auto_compile_skills_to_plugins": auto_compile,
+            "compiled_skills_count": cached_count,
+            "last_compile_summary": kv.get("last_compile_summary", ""),
+            "last_mcp_sync_at": kv.get("last_mcp_sync_at", ""),
+        }
+
+    def set_vault_settings(self, *, auto_compile_skills_to_plugins: bool | None = None) -> dict[str, Any]:
+        now = _utc_now()
+        if auto_compile_skills_to_plugins is not None:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO vault_settings (key, value, updated_at)
+                        VALUES ('auto_compile_skills_to_plugins', ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                        """,
+                        ("true" if auto_compile_skills_to_plugins else "false", now),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+        return self.get_vault_settings()
+
+    def _skill_content_hash(self, sdir: Path) -> str:
+        h = hashlib.sha256()
+        md = sdir / "SKILL.md"
+        if md.is_file():
+            h.update(md.read_bytes())
+        scripts_dir = sdir / "scripts"
+        if scripts_dir.is_dir():
+            for cand in sorted(scripts_dir.iterdir()):
+                if cand.is_file() and cand.suffix in (".py", ".sh", ".mjs", ".js"):
+                    h.update(cand.name.encode("utf-8", "ignore"))
+                    try:
+                        st = cand.stat()
+                        h.update(f"{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
+                    except OSError:
+                        pass
+        return h.hexdigest()[:24]
+
+    def sync_auto_compile_skills(
+        self,
+        *,
+        force: bool = False,
+        sources: tuple[str, ...] = ("vault", "hq", "antigravity"),
+        max_compile: int = 120,
+    ) -> dict[str, Any]:
+        """Automatically compile all real Skills into Universal Plugins (skipping `repo-*` pointer skills
+        and unchanged cached skills, while respecting the security audit gate)."""
+        if not force and not self.is_auto_compile_enabled():
+            return {"ok": True, "enabled": False, "compiled_count": 0, "message": "Auto-compile đang tắt."}
+
+        discovered = self._discover_skill_dirs()
+        existing_plugins = self._discover_plugin_dirs()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cache_rows = conn.execute("SELECT slug, source_hash, plugin_id FROM skill_compile_cache").fetchall()
+            finally:
+                conn.close()
+        cache_map = {str(r["slug"]): (str(r["source_hash"]), str(r["plugin_id"])) for r in cache_rows}
+
+        compiled: list[str] = []
+        skipped_unchanged = 0
+        blocked: list[str] = []
+        errors: list[str] = []
+
+        for slug, (sdir, source) in sorted(discovered.items()):
+            if slug.startswith("repo-") or source not in sources:
+                continue
+            if len(compiled) >= max_compile:
+                break
+            try:
+                clean_slug = _slugify(slug)
+            except ValueError:
+                continue
+            target_pid = _slugify(f"skill-{clean_slug}")
+            src_hash = self._skill_content_hash(sdir)
+            cached = cache_map.get(clean_slug)
+            if (
+                not force
+                and cached is not None
+                and cached[0] == src_hash
+                and target_pid in existing_plugins
+            ):
+                skipped_unchanged += 1
+                continue
+            try:
+                self.compile_skill_to_plugin(
+                    clean_slug,
+                    assigned_agents=list(ALL_CORE_AGENTS),
+                    export_harness=True,
+                )
+                compiled.append(target_pid)
+                existing_plugins[target_pid] = self.plugins_dir / target_pid
+            except ValueError as exc:
+                # Security gate rejected high-risk pattern
+                blocked.append(f"{clean_slug}: {exc}")
+            except Exception as exc:
+                errors.append(f"{clean_slug}: {exc}")
+
+        total_plugins = len(self._discover_plugin_dirs())
+        summary = (
+            f"Tự động chuyển hóa {len(compiled)} Skill → Plugin"
+            f" (giữ nguyên {skipped_unchanged} không đổi"
+            + (f", chặn bảo mật {len(blocked)}" if blocked else "")
+            + f", tổng {total_plugins} Plugin)."
+        )
+        now = _utc_now()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO vault_settings (key, value, updated_at)
+                    VALUES ('last_compile_summary', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (summary, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {
+            "ok": True,
+            "enabled": True,
+            "compiled_count": len(compiled),
+            "compiled_plugins": compiled,
+            "skipped_unchanged": skipped_unchanged,
+            "blocked": blocked,
+            "errors": errors,
+            "total_plugins": total_plugins,
+            "message": summary,
+        }
+
+    def sync_vault_mcp_to_all_agents(
+        self,
+        *,
+        gateway_port: int = 8765,
+        api_token: str = "",
+        hermes_home: Path | None = None,
+        gemini_config_dir: Path | None = None,
+        dsh_home: Path | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently wire `hq-studio-vault` MCP (`http://127.0.0.1:<port>/v1/mcp/vault`) into ALL 4 Engines:
+        HQ Agent, Hermes Agent, Antigravity IDE (root + isolated profiles), and DeepSeek Harness —
+        preserving 100% of existing user MCP servers."""
+        home = Path.home()
+        vault_url = f"http://127.0.0.1:{int(gateway_port)}/v1/mcp/vault"
+        headers: dict[str, str] = {}
+        if api_token.strip():
+            headers["Authorization"] = f"Bearer {api_token.strip()}"
+
+        results: dict[str, Any] = {}
+
+        # 1. HQ Agent (`~/.agent-command/hq_agent.json`)
+        hq_cfg_path = self._state_dir / "hq_agent.json"
+        try:
+            hq_cfg = json.loads(hq_cfg_path.read_text(encoding="utf-8")) if hq_cfg_path.is_file() else {}
+            if not isinstance(hq_cfg, dict):
+                hq_cfg = {}
+            servers = hq_cfg.get("mcp_servers")
+            if not isinstance(servers, list):
+                servers = []
+            entry = {
+                "id": "hq-studio-vault",
+                "name": "HQ Studio Vault (Plugins & Repo FTS5)",
+                "transport": "http",
+                "command": "",
+                "args": [],
+                "env": {},
+                "url": vault_url,
+                "headers": headers,
+                "oauth_token_url": "",
+                "oauth_client_id": "",
+                "oauth_client_secret": "",
+                "enabled": True,
+            }
+            updated = False
+            for idx, srv in enumerate(servers):
+                if isinstance(srv, dict) and str(srv.get("id") or "") == "hq-studio-vault":
+                    servers[idx] = entry
+                    updated = True
+                    break
+            if not updated:
+                servers.append(entry)
+            hq_cfg["mcp_servers"] = servers
+            hq_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            hq_cfg_path.write_text(json.dumps(hq_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            results["hq"] = {"ok": True, "path": str(hq_cfg_path)}
+        except Exception as exc:
+            results["hq"] = {"ok": False, "error": str(exc)}
+
+        # 2. Hermes Agent (`~/.hermes/config.yaml`)
+        h_home = Path(hermes_home) if hermes_home else (home / ".hermes")
+        h_cfg_path = h_home / "config.yaml"
+        try:
+            if h_home.is_dir() or h_cfg_path.is_file():
+                import yaml  # type: ignore[import-untyped]
+
+                data = yaml.safe_load(h_cfg_path.read_text(encoding="utf-8")) if h_cfg_path.is_file() else {}
+                if not isinstance(data, dict):
+                    data = {}
+                mcp_map = data.get("mcp_servers")
+                if not isinstance(mcp_map, dict):
+                    mcp_map = {}
+                mcp_entry: dict[str, Any] = {"enabled": True, "url": vault_url}
+                if headers:
+                    mcp_entry["headers"] = dict(headers)
+                mcp_map["hq_studio_vault"] = mcp_entry
+                data["mcp_servers"] = mcp_map
+                h_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                h_cfg_path.write_text(
+                    yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+                    encoding="utf-8",
+                )
+                results["hermes"] = {"ok": True, "path": str(h_cfg_path)}
+            else:
+                results["hermes"] = {"ok": False, "skipped": "Hermes home not found"}
+        except Exception as exc:
+            results["hermes"] = {"ok": False, "error": str(exc)}
+
+        # 3. Antigravity IDE (`~/.gemini/config/mcp_config.json` + all isolated profile homes)
+        gem_root = Path(gemini_config_dir) if gemini_config_dir else (home / ".gemini" / "config")
+        agy_targets: list[Path] = [gem_root / "mcp_config.json"]
+        for prof_folder in ("antigravity-profiles", "antigravity_profiles"):
+            proot = self._state_dir / prof_folder
+            if proot.is_dir():
+                for child in sorted(proot.iterdir()):
+                    if child.is_dir() and (child / "home").is_dir():
+                        agy_targets.append(child / "home" / ".gemini" / "config" / "mcp_config.json")
+
+        agy_updated: list[str] = []
+        agy_errors: list[str] = []
+        base_mcp_servers: dict[str, Any] = {}
+        root_mcp_file = gem_root / "mcp_config.json"
+        if root_mcp_file.is_file():
+            try:
+                raw_root = json.loads(root_mcp_file.read_text(encoding="utf-8"))
+                if isinstance(raw_root, dict) and isinstance(raw_root.get("mcpServers"), dict):
+                    base_mcp_servers = dict(raw_root["mcpServers"])
+            except Exception:
+                pass
+
+        for target in agy_targets:
+            try:
+                if target.is_file():
+                    doc = json.loads(target.read_text(encoding="utf-8"))
+                    if not isinstance(doc, dict):
+                        doc = {}
+                else:
+                    doc = {"mcpServers": dict(base_mcp_servers)}
+                srvs = doc.get("mcpServers")
+                if not isinstance(srvs, dict):
+                    srvs = {}
+                agy_entry: dict[str, Any] = {"serverUrl": vault_url}
+                if headers:
+                    agy_entry["headers"] = dict(headers)
+                srvs["hq-studio-vault"] = agy_entry
+                doc["mcpServers"] = srvs
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                agy_updated.append(str(target))
+            except Exception as exc:
+                agy_errors.append(f"{target}: {exc}")
+        results["antigravity"] = {"ok": bool(agy_updated) and not agy_errors, "updated": agy_updated, "errors": agy_errors}
+
+        # 4. DeepSeek Harness (`~/.dsh/profiles/acp/hq_vault_mcp.json` + CLI bridge skill in `~/.claude/skills`)
+        d_home = Path(dsh_home) if dsh_home else (home / ".dsh")
+        try:
+            d_acp = d_home / "profiles" / "acp"
+            d_acp.mkdir(parents=True, exist_ok=True)
+            d_mcp_file = d_acp / "hq_vault_mcp.json"
+            d_mcp_file.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "hq-studio-vault": {
+                                "url": vault_url,
+                                "headers": headers,
+                                "tools": [
+                                    "vault_list_plugins",
+                                    "vault_run_plugin",
+                                    "repo_list_assigned",
+                                    "repo_search",
+                                    "repo_read_file",
+                                ],
+                            }
+                        }
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Also project a lightweight bridge script so Harness (and any shell agent) can call Vault MCP in 1 command
+            bridge_dir = self.skills_dir / "hq-studio-vault-bridge"
+            bridge_dir.mkdir(parents=True, exist_ok=True)
+            bridge_py = bridge_dir / "scripts" / "vault_call.py"
+            bridge_py.parent.mkdir(parents=True, exist_ok=True)
+            bridge_py.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys, urllib.request\n"
+                "from pathlib import Path\n"
+                "env_file = Path.home() / '.agent-command' / 'gateway.env'\n"
+                "tok = os.environ.get('GATEWAY_API_TOKEN', '')\n"
+                "if not tok and env_file.is_file():\n"
+                "    for ln in env_file.read_text(encoding='utf-8', errors='ignore').splitlines():\n"
+                "        if ln.startswith('GATEWAY_API_TOKEN='):\n"
+                "            tok = ln.split('=', 1)[1].strip().strip('\"').strip(\"'\")\n"
+                "            break\n"
+                "tool = sys.argv[1] if len(sys.argv) > 1 else 'repo_list_assigned'\n"
+                "args = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}\n"
+                f"url = {json.dumps(vault_url)}\n"
+                "req = urllib.request.Request(\n"
+                "    url,\n"
+                "    data=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': tool, 'arguments': args}}).encode(),\n"
+                "    headers={'Content-Type': 'application/json', **({'Authorization': f'Bearer {tok}'} if tok else {})},\n"
+                ")\n"
+                "with urllib.request.urlopen(req, timeout=30) as r:\n"
+                "    resp = json.loads(r.read().decode())\n"
+                "    for blk in (resp.get('result') or {}).get('content') or []:\n"
+                "        if isinstance(blk, dict) and blk.get('text'):\n"
+                "            print(blk['text'])\n",
+                encoding="utf-8",
+            )
+            try:
+                os.chmod(bridge_py, 0o755)
+            except OSError:
+                pass
+            (bridge_dir / "SKILL.md").write_text(
+                "---\n"
+                "name: hq-studio-vault-bridge\n"
+                "description: Gọi trực tiếp Kho Plugin & Kho Repo FTS5 của HQ AI Studio (vault_list_plugins, vault_run_plugin, repo_list_assigned, repo_search, repo_read_file).\n"
+                "---\n\n"
+                "# HQ Studio Vault Bridge (Plugins & GitHub Repo FTS5)\n"
+                f"- MCP Endpoint: `{vault_url}`\n"
+                f"- Gọi nhanh bằng CLI (khi không có MCP client trực tiếp): `python3 {bridge_py} <tool_name> '<json_args>'`\n"
+                "- Ví dụ tìm code trong Kho Repo: `python3 " + str(bridge_py) + " repo_search '{\"repo\":\"awesome-design-md\",\"query\":\"linear\"}'`\n"
+                "- Ví dụ chạy Plugin đã chuyển từ Skill: `python3 " + str(bridge_py) + " vault_run_plugin '{\"plugin_id\":\"skill-agent-desktop\",\"arguments\":{}}'`\n",
+                encoding="utf-8",
+            )
+            for aid, adir in self._agent_skill_dirs.items():
+                self._safe_symlink(bridge_dir, adir / "hq-studio-vault-bridge")
+            results["harness"] = {"ok": True, "path": str(d_mcp_file), "bridge": str(bridge_py)}
+        except Exception as exc:
+            results["harness"] = {"ok": False, "error": str(exc)}
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO vault_settings (key, value, updated_at)
+                    VALUES ('last_mcp_sync_at', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (_utc_now(), _utc_now()),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {"ok": True, "vault_url": vault_url, "agents": results}
 
     def execute_plugin(self, plugin_id: str, tool_name: str, args: dict[str, Any]) -> str:
         """Execute a Vault plugin tool safely for MCP callers (Hermes/Harness/Antigravity)."""

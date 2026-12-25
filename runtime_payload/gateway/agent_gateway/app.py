@@ -366,9 +366,26 @@ class GatewayRuntime:
 
         if self._autoscan_task is None or self._autoscan_task.done():
             async def _autoscan_loop() -> None:
+                # Initial startup sync: ensure all 4 agents are wired to `/v1/mcp/vault`
+                # and all real Skills are auto-compiled into Universal Plugins!
+                await asyncio.sleep(3.0)
+                try:
+                    await asyncio.to_thread(
+                        self.studio_vault.sync_vault_mcp_to_all_agents,
+                        gateway_port=self.config.port,
+                        api_token=self.config.api_token,
+                        hermes_home=self.config.hermes_home,
+                        dsh_home=self.config.dsh_home,
+                    )
+                    if self.studio_vault.is_auto_compile_enabled():
+                        await asyncio.to_thread(self.studio_vault.sync_auto_compile_skills)
+                except Exception:
+                    pass
                 while True:
-                    await asyncio.sleep(900.0)
+                    await asyncio.sleep(600.0)
                     try:
+                        if self.studio_vault.is_auto_compile_enabled():
+                            await asyncio.to_thread(self.studio_vault.sync_auto_compile_skills)
                         due = await asyncio.to_thread(self.studio_vault.is_autoscan_due)
                         if due:
                             res = await asyncio.to_thread(self.studio_vault.run_auto_scan, mode="scheduled")
@@ -3667,6 +3684,36 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         if not deleted:
             raise HTTPException(status_code=404, detail="Không tìm thấy repo.")
         return {"ok": True, "deleted": slug}
+
+    @app.get("/v1/vault/settings", dependencies=[Depends(require_auth)])
+    async def vault_get_settings() -> dict[str, Any]:
+        return {"ok": True, **(await asyncio.to_thread(rt.studio_vault.get_vault_settings))}
+
+    @app.put("/v1/vault/settings", dependencies=[Depends(require_auth)])
+    async def vault_put_settings(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            rt.studio_vault.set_vault_settings,
+            auto_compile_skills_to_plugins=payload.get("auto_compile_skills_to_plugins"),
+        )
+        return {"ok": True, **res}
+
+    @app.post("/v1/vault/skills/auto-compile-all", dependencies=[Depends(require_auth)])
+    async def vault_auto_compile_all(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        return await asyncio.to_thread(
+            rt.studio_vault.sync_auto_compile_skills,
+            force=bool(body.get("force", False)),
+        )
+
+    @app.post("/v1/vault/sync-mcp", dependencies=[Depends(require_auth)])
+    async def vault_sync_mcp_all() -> dict[str, Any]:
+        return await asyncio.to_thread(
+            rt.studio_vault.sync_vault_mcp_to_all_agents,
+            gateway_port=rt.config.port,
+            api_token=rt.config.api_token,
+            hermes_home=rt.config.hermes_home,
+            dsh_home=rt.config.dsh_home,
+        )
 
     @app.post("/v1/mcp/vault", dependencies=[Depends(require_auth)])
     async def vault_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:
