@@ -35,7 +35,9 @@ class SessionStore:
                     model TEXT,
                     status TEXT NOT NULL DEFAULT 'idle',
                     updated_at TEXT NOT NULL,
-                    recovery_attempted INTEGER NOT NULL DEFAULT 0
+                    recovery_attempted INTEGER NOT NULL DEFAULT 0,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'user'
                 )
                 """
             )
@@ -47,6 +49,23 @@ class SessionStore:
                 self._conn.execute(
                     "ALTER TABLE sessions ADD COLUMN recovery_attempted INTEGER NOT NULL DEFAULT 0"
                 )
+            if "hidden" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0"
+                )
+            if "source" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'user'"
+                )
+            # One-time safe cleanup: hide legacy group sub-sessions so they never clutter `Phiên`.
+            self._conn.execute(
+                """
+                UPDATE sessions
+                SET hidden = 1, source = 'group'
+                WHERE COALESCE(hidden, 0) = 0
+                  AND (title LIKE '[Group] %' OR title LIKE 'Group grp_%' OR title LIKE 'Group %')
+                """
+            )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS events (
@@ -86,6 +105,8 @@ class SessionStore:
         status: str = "idle",
         updated_at: str | None = None,
         recovery_attempted: int | None = None,
+        hidden: bool | None = None,
+        source: str | None = None,
     ) -> None:
         ts = updated_at or utc_now_iso()
         effective_recovery = (
@@ -93,11 +114,13 @@ class SessionStore:
             if recovery_attempted is not None
             else (0 if status == "running" else None)
         )
+        eff_hidden = int(hidden) if hidden is not None else None
+        eff_source = source.strip() if source else None
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO sessions (session_id, engine, title, cwd, profile, model, status, updated_at, recovery_attempted)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sessions (session_id, engine, title, cwd, profile, model, status, updated_at, recovery_attempted, hidden, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     engine = excluded.engine,
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
@@ -109,6 +132,14 @@ class SessionStore:
                     recovery_attempted = CASE
                         WHEN ? IS NOT NULL THEN ?
                         ELSE sessions.recovery_attempted
+                    END,
+                    hidden = CASE
+                        WHEN ? IS NOT NULL THEN ?
+                        ELSE sessions.hidden
+                    END,
+                    source = CASE
+                        WHEN ? IS NOT NULL THEN ?
+                        ELSE sessions.source
                     END
                 """,
                 (
@@ -121,8 +152,14 @@ class SessionStore:
                     status,
                     ts,
                     effective_recovery if effective_recovery is not None else 0,
+                    eff_hidden if eff_hidden is not None else 0,
+                    eff_source if eff_source is not None else "user",
                     effective_recovery,
                     effective_recovery,
+                    eff_hidden,
+                    eff_hidden,
+                    eff_source,
+                    eff_source,
                 ),
             )
             self._conn.commit()
@@ -134,9 +171,12 @@ class SessionStore:
         profile: str | None = None,
         cwd: str | None = None,
         limit: int = 80,
+        include_hidden: bool = False,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
+        if not include_hidden:
+            clauses.append("COALESCE(hidden, 0) = 0")
         if engine:
             clauses.append("engine = ?")
             params.append(engine)
@@ -162,9 +202,26 @@ class SessionStore:
                 "model": r["model"],
                 "status": r["status"],
                 "updated_at": r["updated_at"],
+                "hidden": bool(r["hidden"]) if "hidden" in r.keys() else False,
+                "source": str(r["source"]) if "source" in r.keys() else "user",
             }
             for r in rows
         ]
+
+    def hidden_session_ids(self) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT session_id FROM sessions WHERE COALESCE(hidden, 0) = 1"
+            ).fetchall()
+        return {str(r["session_id"]) for r in rows}
+
+    def set_session_hidden(self, session_id: str, *, hidden: bool = True, source: str = "group") -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET hidden = ?, source = ? WHERE session_id = ?",
+                (1 if hidden else 0, source, session_id),
+            )
+            self._conn.commit()
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -183,6 +240,8 @@ class SessionStore:
             "model": row["model"],
             "status": row["status"],
             "updated_at": row["updated_at"],
+            "hidden": bool(row["hidden"]) if "hidden" in row.keys() else False,
+            "source": str(row["source"]) if "source" in row.keys() else "user",
         }
 
     def delete_session(self, session_id: str) -> bool:

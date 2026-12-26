@@ -215,3 +215,95 @@ sys.exit(0)
         assert r_reset.status_code == 200
         assert r_reset.json()["profile"]["name"] == "backup@example.com"
 
+
+def test_filter_ephemeral_proxy_workspaces(tmp_path: Path) -> None:
+    import sqlite3
+    from agent_gateway.adapters.antigravity import is_ephemeral_proxy_workspace
+
+    # Ephemeral switch-google proxy & exact OS temp roots must be filtered
+    assert is_ephemeral_proxy_workspace("/Users/demo/.switch-google/agy-proxy/workspace") is True
+    assert is_ephemeral_proxy_workspace('["file:///Users/demo/.switch-google/agy-proxy/workspace"]') is True
+    assert is_ephemeral_proxy_workspace("/Users/demo/.switch-google/agy-profiles/acc-1/workspace") is True
+    assert is_ephemeral_proxy_workspace(
+        '["file:///var/folders/s6/30n5v07s2bj72t42_tdm3bj00000gn/T","file:///private/var/folders/s6/30n5v07s2bj72t42_tdm3bj00000gn/T"]'
+    ) is True
+    assert is_ephemeral_proxy_workspace("/private/var/folders/s6/30n5v07s2bj72t42_tdm3bj00000gn/T") is True
+    assert is_ephemeral_proxy_workspace("/tmp") is True
+    assert is_ephemeral_proxy_workspace(r"C:\Users\demo\AppData\Local\Temp") is True
+
+    # Real project paths and subdirs (e.g. pytest tmp_path) must remain visible
+    assert is_ephemeral_proxy_workspace("/Users/demo/Development") is False
+    assert is_ephemeral_proxy_workspace('["file:///Users/demo/Development/app"]') is False
+    assert is_ephemeral_proxy_workspace("/private/var/folders/s6/30n5v07s2bj72t42_tdm3bj00000gn/T/pytest-of-u/test_0") is False
+
+    # End-to-end check on GET /v1/sessions filtering
+    agy_home = tmp_path / "agy_home"
+    agy_home.mkdir(parents=True)
+    db = agy_home / "conversation_summaries.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT,
+            title TEXT,
+            preview TEXT,
+            last_modified_time TEXT,
+            workspace_uris TEXT,
+            status TEXT,
+            killed INTEGER DEFAULT 0
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, 0)",
+        [
+            (
+                "proxy-1",
+                "Khả Năng Của Agent",
+                "proxy leak",
+                "2026-12-25 16:00:00+00:00",
+                '["file:///var/folders/s6/30n5v07s2bj72t42_tdm3bj00000gn/T","file:///private/var/folders/s6/30n5v07s2bj72t42_tdm3bj00000gn/T"]',
+                "CASCADE_RUN_STATUS_IDLE",
+            ),
+            (
+                "proxy-2",
+                "Hi",
+                "proxy workspace",
+                "2026-12-25 16:01:00+00:00",
+                '["file:///Users/demo/.switch-google/agy-proxy/workspace"]',
+                "CASCADE_RUN_STATUS_IDLE",
+            ),
+            (
+                "real-1",
+                "Real Dev Session",
+                "ok",
+                "2026-12-25 15:59:00+00:00",
+                f'["file://{tmp_path}"]',
+                "CASCADE_RUN_STATUS_IDLE",
+            ),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    cfg = GatewayConfig(
+        api_token="tok-filter",
+        state_dir=tmp_path / "state",
+        workspace_roots=[tmp_path],
+        antigravity_home=agy_home,
+        agy_bin="",
+        hermes_acp_cmd=[],
+        harness_cmd=[],
+        hq_agent_cmd=[],
+    )
+    rt = GatewayRuntime(cfg)
+    app = create_app(rt)
+    hdr = {"Authorization": "Bearer tok-filter"}
+    with TestClient(app) as client:
+        res = client.get("/v1/sessions", headers=hdr)
+        assert res.status_code == 200
+        ids = [s["session_id"] for s in res.json()["sessions"]]
+        assert "real-1" in ids
+        assert "proxy-1" not in ids
+        assert "proxy-2" not in ids
+

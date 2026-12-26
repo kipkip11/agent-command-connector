@@ -24,7 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 
 from . import __version__
 from .acp_client import AcpSessionBusyError, is_acp_auth_or_connection_error
-from .adapters.antigravity import AntigravityAdapter
+from .adapters.antigravity import AntigravityAdapter, is_ephemeral_proxy_workspace
 from .adapters.harness import HarnessAdapter
 from .adapters.hermes import HermesAdapter
 from .adapters.hq import HqAgentAdapter
@@ -72,6 +72,7 @@ from .hub_poller import HubBackgroundPoller
 from .remote_worker import RemoteWorkerService
 from .stt_service import GatewaySttService
 from .tts_service import GatewayTtsService
+from .flow_tracker import FlowTracker, resolve_engine_node
 from .update_broker import UpdateBroker
 
 
@@ -85,12 +86,17 @@ class GatewayRuntime:
         self.fleet_store.reset_stale_running_groups()
         self.group_orchestrator = GroupOrchestrator(self)
         self.bus = SessionStreamBus(store=self.store)
-        self.memory_hub = MemoryHub(self.store)
+        self.flow_tracker = FlowTracker(on_emit=lambda ev: self.broadcast_global("flow.activity", ev))
+        self.memory_hub = MemoryHub(
+            self.store,
+            on_flow_event=lambda p: self.flow_tracker.emit(**p),
+        )
         self.telemetry = TelemetryTracker(self.config.state_dir / "telemetry.db")
         self.browser_bridge = CdpBrowserBridge(self.config.state_dir)
         self.studio_vault = StudioVault(
             self.config.state_dir,
             hermes_skills_dir=self.config.hermes_home / "skills",
+            on_flow_event=lambda p: self.flow_tracker.emit(**p),
         )
         self.agent_roster = AgentRosterManager(
             self.config.state_dir,
@@ -145,6 +151,40 @@ class GatewayRuntime:
                 str(data.get("text") or ""),
                 model=str(session_meta.get("model") or ""),
             )
+            self.flow_tracker.emit(
+                source="user",
+                via="gateway",
+                target=resolve_engine_node(engine),
+                kind="run",
+                engine=engine,
+                action="user.message",
+                label=f"Gửi yêu cầu → {engine_label}",
+                detail=str(data.get("text") or "")[:90],
+            )
+            return
+        elif ev_type == "tool.call":
+            tname = str(data.get("name") or data.get("tool") or "tool")
+            lower_t = tname.lower()
+            if "memory" in lower_t:
+                self.flow_tracker.emit(
+                    source=resolve_engine_node(engine),
+                    via="mcp_memory",
+                    target="memory_facts" if ("fact" in lower_t or "recall" in lower_t) else "memory_state",
+                    kind="write" if "save" in lower_t else "read",
+                    engine=engine,
+                    action="tool.call",
+                    label=f"{engine_label}: {tname}",
+                )
+            elif "vault" in lower_t or "repo" in lower_t:
+                self.flow_tracker.emit(
+                    source=resolve_engine_node(engine),
+                    via="mcp_vault",
+                    target="vault_skills" if "plugin" in lower_t else "vault_repos",
+                    kind="read" if ("search" in lower_t or "read" in lower_t or "list" in lower_t) else "run",
+                    engine=engine,
+                    action="tool.call",
+                    label=f"{engine_label}: {tname}",
+                )
             return
         elif ev_type in ("message.delta", "thought.delta"):
             delta_txt = str(data.get("delta") or "")
@@ -192,6 +232,15 @@ class GatewayRuntime:
             )
         elif ev_type == "error":
             self.store.update_session_status(session_id, "idle")
+            self.flow_tracker.emit(
+                source=resolve_engine_node(engine),
+                target="gateway",
+                kind="error",
+                engine=engine,
+                action="error",
+                label=f"Lỗi phiên ({engine_label})",
+                detail=str(data.get("message") or data.get("error") or "")[:100],
+            )
         elif ev_type == "done":
             self.store.update_session_status(session_id, "idle")
             stop_reason = str(data.get("stop_reason") or "completed").strip().lower()
@@ -207,6 +256,17 @@ class GatewayRuntime:
                     stop_reason=stop_reason,
                 )
                 await self.bus.publish(session_id, engine, "turn.metrics", turn_metrics_summary)
+                tps_val = float((turn_metrics_summary or {}).get("tokens_per_sec") or 0.0)
+                self.flow_tracker.emit(
+                    source=resolve_engine_node(engine),
+                    via="gateway",
+                    target="telemetry",
+                    kind="write",
+                    engine=engine,
+                    action="turn.metrics",
+                    label=f"Ghi Telemetry ({engine_label})",
+                    detail=f"{tps_val:.1f} tok/s" if tps_val > 0 else stop_reason,
+                )
             except Exception:
                 pass
             try:
@@ -218,6 +278,16 @@ class GatewayRuntime:
                     session_id,
                     engine,
                     profile=profile_lbl,
+                )
+                self.flow_tracker.emit(
+                    source=resolve_engine_node(engine),
+                    via="gateway",
+                    target="memory_state",
+                    kind="write",
+                    engine=engine,
+                    action="record_episode",
+                    label=f"Lưu Episode ({engine_label})",
+                    detail=session_id[:40],
                 )
             except Exception:
                 pass
@@ -1522,6 +1592,13 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     async def audit_hq_agent_security() -> dict[str, Any]:
         return await asyncio.to_thread(rt.hq.audit_extensions)
 
+    @app.get("/v1/hq-agent/decisions", dependencies=[Depends(require_auth)])
+    async def list_hq_agent_decisions(
+        session_id: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.hq.list_decisions, session_id, limit)
+
     @app.get("/v1/quota", dependencies=[Depends(require_auth)])
     async def get_quota(
         engine: EngineId | None = Query(default=None),
@@ -1687,6 +1764,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         profile: str | None = Query(default=None),
         cwd: str | None = Query(default=None),
         limit: int = Query(default=150, ge=1, le=300),
+        include_internal: bool = Query(default=False),
     ) -> dict[str, Any]:
         resolved_cwd = _resolve_existing_cwd(cwd, fallback_to_default=False)
         stored = rt.store.list_sessions(
@@ -1694,8 +1772,35 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             profile=profile,
             cwd=resolved_cwd,
             limit=limit,
+            include_hidden=include_internal,
         )
         merged: dict[str, dict[str, Any]] = {s["session_id"]: s for s in stored}
+        hidden_ids = set() if include_internal else rt.store.hidden_session_ids()
+
+        def _is_internal_junk_session(item: dict[str, Any]) -> bool:
+            if include_internal:
+                return False
+            sid = str(item.get("session_id") or "")
+            if sid in hidden_ids or bool(item.get("hidden")):
+                return True
+            src = str(item.get("source") or "").lower()
+            if src in ("group", "internal", "cron", "oneshot"):
+                return True
+            title = str(item.get("title") or "").strip()
+            if (
+                title.startswith("[Group] ")
+                or title.startswith("Group grp_")
+                or title.startswith("Group ag_")
+                or title.startswith('{"title":')
+                or title.startswith("<sg_tool_calls>")
+            ):
+                return True
+            if (
+                str(item.get("engine") or "") == "antigravity"
+                and is_ephemeral_proxy_workspace(str(item.get("cwd") or ""))
+            ):
+                return True
+            return False
 
         target_engines: list[EngineId] = [engine] if engine else ["hq", "antigravity", "hermes", "harness"]
         live_lists = await asyncio.gather(
@@ -1708,6 +1813,8 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             for item in live:
                 sid = str(item.get("session_id") or "")
                 if not sid:
+                    continue
+                if _is_internal_junk_session(item):
                     continue
                 prev = merged.get(sid)
                 if prev:
@@ -1725,7 +1832,8 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                         item["last_message_preview"] = prev["last_message_preview"]
                 merged[sid] = item
 
-        ordered = sorted(merged.values(), key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+        visible = [s for s in merged.values() if not _is_internal_junk_session(s)]
+        ordered = sorted(visible, key=lambda x: str(x.get("updated_at") or ""), reverse=True)
         return {"sessions": ordered[:limit]}
 
     @app.post("/v1/sync", dependencies=[Depends(require_auth)])
@@ -3436,11 +3544,21 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             session_id=session_id,
             limit=limit,
         )
+        rt.flow_tracker.emit(
+            source="user",
+            via="mcp_memory",
+            target="memory_facts",
+            kind="read",
+            action="rest_recall_facts",
+            label=f"Tra cứu {len(facts)} fact",
+            detail=query[:80] or "danh sách",
+        )
         return {"ok": True, "facts": facts, "count": len(facts)}
 
     @app.post("/v1/memory/facts", dependencies=[Depends(require_auth)])
     async def memory_create_fact(payload: dict[str, Any]) -> dict[str, Any]:
         try:
+            author_eng = str(payload.get("author_engine") or "studio")
             saved = await asyncio.to_thread(
                 rt.memory_hub.save_fact,
                 topic=str(payload.get("topic") or "general"),
@@ -3448,10 +3566,20 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                 scope=str(payload.get("scope") or "workspace"),
                 workspace_cwd=str(payload.get("workspace_cwd") or ""),
                 session_id=str(payload.get("session_id") or ""),
-                author_engine=str(payload.get("author_engine") or "studio"),
+                author_engine=author_eng,
                 author_session_id=str(payload.get("author_session_id") or ""),
                 confidence=float(payload.get("confidence", 1.0)),
                 supersede_topic=bool(payload.get("supersede_topic", True)),
+            )
+            rt.flow_tracker.emit(
+                source=resolve_engine_node(author_eng),
+                via="mcp_memory",
+                target="memory_facts",
+                kind="write",
+                engine=author_eng,
+                action="rest_save_fact",
+                label=f"Lưu fact: {saved.get('topic', 'general')}",
+                detail=str(saved.get("fact") or "")[:90],
             )
             return {"ok": True, "fact": saved}
         except ValueError as exc:
@@ -3697,6 +3825,15 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     @app.get("/v1/vault/repos/{slug}/search", dependencies=[Depends(require_auth)])
     async def vault_search_repo(slug: str, query: str = Query(default=""), limit: int = Query(default=8, ge=1, le=30)) -> dict[str, Any]:
         hits = await asyncio.to_thread(rt.studio_vault.search_repo, slug, query, limit)
+        rt.flow_tracker.emit(
+            source="gateway",
+            via="mcp_vault",
+            target="vault_repos",
+            kind="read",
+            action="rest_repo_search",
+            label=f"Tìm repo: {slug}",
+            detail=f"'{query[:60]}' → {len(hits)} kết quả",
+        )
         return {"ok": True, "hits": hits}
 
     @app.delete("/v1/vault/repos/{slug}", dependencies=[Depends(require_auth)])
@@ -3743,9 +3880,17 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     # --- Agent Roster (Auto-Discover + Custom Job Agents) & Multi-Agent Groups (#7, #8) ---
 
     @app.get("/v1/studio/agents", dependencies=[Depends(require_auth)])
-    async def studio_list_agents() -> dict[str, Any]:
+    async def studio_list_agents(include_remote: bool = Query(default=True)) -> dict[str, Any]:
         agents = await asyncio.to_thread(rt.agent_roster.list_agents)
+        if include_remote:
+            remote_agents = await asyncio.to_thread(rt.agent_roster.list_remote_agents, rt)
+            agents = [*agents, *remote_agents]
         return {"ok": True, "agents": agents, "count": len(agents)}
+
+    @app.get("/v1/studio/agents/health", dependencies=[Depends(require_auth)])
+    async def studio_agents_health(force: bool = Query(default=False)) -> dict[str, Any]:
+        health = await rt.agent_roster.get_agents_health(rt, force=force)
+        return {"ok": True, "health": health, "count": len(health)}
 
     @app.post("/v1/studio/agents", dependencies=[Depends(require_auth)])
     async def studio_create_agent(payload: dict[str, Any]) -> dict[str, Any]:
@@ -3769,7 +3914,18 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     @app.post("/v1/studio/agent-groups", dependencies=[Depends(require_auth)])
     async def studio_save_agent_group(payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            return await asyncio.to_thread(rt.agent_roster.create_or_update_group, payload)
+            return await asyncio.to_thread(rt.agent_roster.create_or_update_group, payload, rt=rt)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/studio/agent-groups/import-room/{room_id}", dependencies=[Depends(require_auth)])
+    async def studio_import_legacy_group_room(room_id: str) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(rt.agent_roster.import_legacy_group_room, rt, room_id)
+            rt.broadcast_global("agent_group.updated", {"group_id": res["group"]["group_id"], "reason": "imported"})
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3778,22 +3934,104 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         g = await asyncio.to_thread(rt.agent_roster.get_group, group_id)
         if not g:
             raise HTTPException(status_code=404, detail="Không tìm thấy nhóm Agent.")
+        health = await rt.agent_roster.get_agents_health(rt, force=False)
+        for m in g.get("members") or []:
+            aid = str(m.get("agent_id") or "")
+            if aid in health:
+                m["health"] = health[aid]
         return {"ok": True, "group": g}
 
     @app.post("/v1/studio/agent-groups/{group_id}/messages", dependencies=[Depends(require_auth)])
     async def studio_send_agent_group_message(group_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
+            rt.flow_tracker.emit(
+                source="user",
+                via="gateway",
+                target="groups",
+                kind="run",
+                engine="groups",
+                action="group_message",
+                label="Điều phối Nhóm AI",
+                detail=str(payload.get("text") or "")[:90],
+            )
             return await rt.agent_roster.dispatch_group_message(
                 rt,
                 group_id,
                 text=str(payload.get("text") or ""),
                 sender_name=str(payload.get("sender_name") or "Bạn"),
             )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)) from exc
 
+    @app.post("/v1/studio/agent-groups/{group_id}/stop", dependencies=[Depends(require_auth)])
+    async def studio_stop_agent_group(group_id: str) -> dict[str, Any]:
+        stopped = await rt.agent_roster.stop_group(rt, group_id)
+        return {"ok": True, "stopped": stopped, "group_id": group_id}
+
+    @app.post("/v1/studio/agent-groups/{group_id}/plan/approve", dependencies=[Depends(require_auth)])
+    async def studio_approve_agent_group_plan(
+        group_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            body = payload or {}
+            raw_assignments = body.get("assignments")
+            return await rt.agent_roster.approve_pending_plan(
+                rt,
+                group_id,
+                modified_assignments=raw_assignments if isinstance(raw_assignments, list) else None,
+                sender_name=str(body.get("sender_name") or "Bạn"),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)) from exc
+
+    @app.post("/v1/studio/agent-groups/{group_id}/plan/reject", dependencies=[Depends(require_auth)])
+    async def studio_reject_agent_group_plan(
+        group_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            body = payload or {}
+            return await asyncio.to_thread(
+                rt.agent_roster.reject_pending_plan,
+                rt,
+                group_id,
+                reason=str(body.get("reason") or ""),
+                sender_name=str(body.get("sender_name") or "Bạn"),
+            )
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)) from exc
+
+    @app.post("/v1/studio/agent-groups/{group_id}/retry/{agent_id}", dependencies=[Depends(require_auth)])
+    async def studio_retry_agent_group_member(
+        group_id: str,
+        agent_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return await rt.agent_roster.retry_member(
+                rt,
+                group_id,
+                agent_id,
+                prompt=str((payload or {}).get("prompt") or ""),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)) from exc
+
+    @app.get("/v1/studio/agent-groups/{group_id}/logs/{agent_id}", dependencies=[Depends(require_auth)])
+    async def studio_agent_group_member_logs(group_id: str, agent_id: str) -> dict[str, Any]:
+        logs = await asyncio.to_thread(rt.agent_roster.get_member_logs, rt, group_id, agent_id)
+        return {"ok": True, "group_id": group_id, "agent_id": agent_id, **logs}
+
     @app.delete("/v1/studio/agent-groups/{group_id}", dependencies=[Depends(require_auth)])
     async def studio_delete_agent_group(group_id: str) -> dict[str, Any]:
+        await rt.agent_roster.stop_group(rt, group_id)
         deleted = await asyncio.to_thread(rt.agent_roster.delete_group, group_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Không tìm thấy nhóm Agent.")
@@ -3828,6 +4066,37 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         if not deleted:
             raise HTTPException(status_code=404, detail="Không tìm thấy Routine.")
         return {"ok": True, "deleted": routine_id}
+
+    # --- Live Project Flow Diagram Snapshot ---
+
+    @app.get("/v1/studio/flow/snapshot", dependencies=[Depends(require_auth)])
+    async def studio_flow_snapshot() -> dict[str, Any]:
+        sessions = await asyncio.to_thread(rt.store.list_sessions, limit=200)
+        running_engines: dict[str, int] = {}
+        active_sessions = 0
+        for s in sessions:
+            if str(s.get("status") or "") == "running":
+                active_sessions += 1
+                eng = resolve_engine_node(str(s.get("engine") or ""))
+                running_engines[eng] = running_engines.get(eng, 0) + 1
+        try:
+            groups = await asyncio.to_thread(rt.fleet_store.list_group_rooms, include_all=True)
+            running_groups = sum(1 for g in groups if str(g.get("status") or "") == "running")
+            if running_groups:
+                running_engines["groups"] = running_groups
+        except Exception:
+            pass
+        avg_tps = await asyncio.to_thread(rt.telemetry.get_system_avg_tps)
+        return await asyncio.to_thread(
+            rt.flow_tracker.build_snapshot,
+            state_dir=rt.config.state_dir,
+            studio_vault=rt.studio_vault,
+            studio_ops=rt.studio_ops,
+            memory_hub=rt.memory_hub,
+            active_sessions_count=active_sessions,
+            active_engines=running_engines,
+            system_avg_tps=avg_tps,
+        )
 
     return app
 

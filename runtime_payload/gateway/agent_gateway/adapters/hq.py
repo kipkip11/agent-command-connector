@@ -17,12 +17,12 @@ from ..models import EngineQuotaSummary, EngineStatus, ModelOption, QuotaBucket,
 from ..provider_sync import sync_all_agents_from_hq
 
 DEFAULT_SYSTEM_PROMPT = (
-    "Bạn là HQ Agent — trợ lý AI kỹ thuật tự trị chạy bằng Rust thuần trong hệ sinh thái HQ AI Studio.\n"
+    "Bạn là HQ Agent v6.0 — Logic-Driven Autonomous Engineer (Rust + Python on-demand).\n"
     "Bạn có đầy đủ công cụ đọc/ghi/chỉnh sửa file, tìm kiếm codebase, chạy lệnh terminal, truy xuất web, bộ nhớ dài hạn và MCP.\n"
-    "Nguyên tắc làm việc:\n"
-    "1. Luôn kiểm tra thực tế bằng công cụ trước khi kết luận; không bịa đặt nội dung file hoặc kết quả lệnh.\n"
-    "2. Thực hiện chỉnh sửa chính xác (surgical edits), bảo toàn logic hiện hữu.\n"
-    "3. Sau khi chạy xong công cụ, luôn viết báo cáo kết quả rõ ràng, ngắn gọn và chính xác cho người dùng."
+    "Nguyên tắc hành động tự chủ bắt buộc (Inspect → Decide → Execute → Verify):\n"
+    "1. TỰ CHỦ THEO LOGIC, KHÔNG HỎI VẶT: Tự suy luận điểm mơ hồ theo convention repo & chọn giải pháp tối giản, an toàn, đảo ngược được; ghi giả định trong báo cáo cuối. Chỉ dừng hỏi khi thiếu bí mật (API key/mật khẩu/OTP) hoặc bị chặn cứng Tier 3.\n"
+    "2. KIỂM CHỨNG THỰC TẾ: Luôn gọi công cụ kiểm tra trước khi kết luận; chạy test/build/lint sau khi sửa code và tự sửa lỗi nếu exit code ≠ 0.\n"
+    "3. AN TOÀN TIER 3 & BÁO CÁO RÕ RÀNG: Không vượt qua chặn cứng Tier 3; báo cáo súc tích kèm bằng chứng thực tế."
 )
 
 PROVIDER_PRESETS: list[dict[str, Any]] = [
@@ -134,6 +134,18 @@ def _default_hq_config() -> dict[str, Any]:
         "max_tokens": 8192,
         "compact_threshold_chars": 120000,
         "load_workspace_skills": True,
+        "reasoning_model": "",
+        "fallback_provider_ids": [],
+        "autonomy": {
+            "mode": "autonomous",
+            "auto_resolve_ambiguity": True,
+            "allow_tier2_without_ask": True,
+            "hard_block_destructive": True,
+            "max_reflexion_retries": 3,
+            "max_plan_nudges": 3,
+            "max_autonomy_nudges": 2,
+            "max_escalations": 1,
+        },
         "providers": [
             {
                 "id": "openai-custom",
@@ -298,6 +310,11 @@ class HqAgentAdapter(AcpAdapterBase):
             "max_tokens": cfg.get("max_tokens", 8192),
             "compact_threshold_chars": int(cfg.get("compact_threshold_chars") or 120000),
             "load_workspace_skills": bool(cfg.get("load_workspace_skills", True)),
+            "reasoning_model": str(cfg.get("reasoning_model") or ""),
+            "fallback_provider_ids": [
+                str(x).strip() for x in (cfg.get("fallback_provider_ids") or []) if str(x).strip()
+            ],
+            "autonomy": self._normalize_autonomy(cfg.get("autonomy")),
             "providers": public_providers,
             "mcp_servers": cfg.get("mcp_servers") or [],
             "bridges": {
@@ -414,6 +431,16 @@ class HqAgentAdapter(AcpAdapterBase):
             current["max_tokens"] = None if val is None else max(256, min(128000, int(val)))
         if "load_workspace_skills" in payload and payload["load_workspace_skills"] is not None:
             current["load_workspace_skills"] = bool(payload["load_workspace_skills"])
+        if "reasoning_model" in payload and payload["reasoning_model"] is not None:
+            current["reasoning_model"] = str(payload["reasoning_model"]).strip()
+        if "fallback_provider_ids" in payload and isinstance(payload["fallback_provider_ids"], list):
+            current["fallback_provider_ids"] = [
+                str(x).strip() for x in payload["fallback_provider_ids"] if str(x).strip()
+            ]
+        if "autonomy" in payload and isinstance(payload["autonomy"], dict):
+            merged = dict(self._normalize_autonomy(current.get("autonomy")))
+            merged.update(payload["autonomy"])
+            current["autonomy"] = self._normalize_autonomy(merged)
         if "mcp_servers" in payload and isinstance(payload["mcp_servers"], list):
             clean_mcps: list[dict[str, Any]] = []
             for idx, m in enumerate(payload["mcp_servers"]):
@@ -1304,6 +1331,77 @@ class HqAgentAdapter(AcpAdapterBase):
             finally:
                 conn.close()
         return {"ok": True, "extensions": self.get_extensions_summary()}
+
+    @staticmethod
+    def _normalize_autonomy(raw: Any) -> dict[str, Any]:
+        src = raw if isinstance(raw, dict) else {}
+        mode = str(src.get("mode") or "autonomous").strip().lower()
+        if mode not in ("autonomous", "guarded", "manual"):
+            mode = "autonomous"
+
+        def _clamp_int(key: str, default: int, lo: int, hi: int) -> int:
+            try:
+                val = int(src.get(key) if src.get(key) is not None else default)
+            except (TypeError, ValueError):
+                val = default
+            return max(lo, min(hi, val))
+
+        return {
+            "mode": mode,
+            "auto_resolve_ambiguity": bool(src.get("auto_resolve_ambiguity", True)),
+            "allow_tier2_without_ask": bool(src.get("allow_tier2_without_ask", True)),
+            "hard_block_destructive": bool(src.get("hard_block_destructive", True)),
+            "max_reflexion_retries": _clamp_int("max_reflexion_retries", 3, 1, 8),
+            "max_plan_nudges": _clamp_int("max_plan_nudges", 3, 0, 6),
+            "max_autonomy_nudges": _clamp_int("max_autonomy_nudges", 2, 0, 4),
+            "max_escalations": _clamp_int("max_escalations", 1, 0, 3),
+        }
+
+    def list_decisions(self, session_id: str | None = None, limit: int = 50) -> dict[str, Any]:
+        if not self._db_path.is_file():
+            return {"ok": True, "decisions": []}
+        lim = max(1, min(200, int(limit or 50)))
+        items: list[dict[str, Any]] = []
+        try:
+            conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                tables = {
+                    str(r[0])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "autonomous_decisions" in tables:
+                    sid = (session_id or "").strip()
+                    if sid:
+                        rows = conn.execute(
+                            "SELECT id, session_id, kind, risk_tier, tool_name, summary, reason, created_at "
+                            "FROM autonomous_decisions WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                            (sid, lim),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT id, session_id, kind, risk_tier, tool_name, summary, reason, created_at "
+                            "FROM autonomous_decisions ORDER BY id DESC LIMIT ?",
+                            (lim,),
+                        ).fetchall()
+                    for r in rows:
+                        items.append(
+                            {
+                                "id": int(r["id"]),
+                                "session_id": str(r["session_id"]),
+                                "kind": str(r["kind"]),
+                                "risk_tier": str(r["risk_tier"]),
+                                "tool_name": str(r["tool_name"]),
+                                "summary": str(r["summary"]),
+                                "reason": str(r["reason"]),
+                                "created_at": str(r["created_at"]),
+                            }
+                        )
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+        return {"ok": True, "decisions": items}
 
     def audit_extensions(self) -> dict[str, Any]:
         """Static security audit across HQ custom skills and plugins (mirrors Rust security.rs)."""

@@ -231,3 +231,73 @@ def test_hq_agent_v2_extensions_crud(tmp_path: Path) -> None:
         ra = client.get("/v1/hq-agent/security/audit", headers=headers)
         assert ra.status_code == 200
         assert ra.json()["risk_level"] == "safe"
+
+
+def test_hq_agent_v6_autonomy_config_and_decisions_api(tmp_path: Path) -> None:
+    import sqlite3
+
+    rt = _make_runtime(tmp_path)
+    app = create_app(rt)
+    headers = {"Authorization": "Bearer test-token-hq"}
+
+    with TestClient(app) as client:
+        r0 = client.get("/v1/hq-agent/config", headers=headers)
+        assert r0.status_code == 200
+        b0 = r0.json()
+        assert b0["autonomy"]["mode"] == "autonomous"
+        assert b0["autonomy"]["hard_block_destructive"] is True
+        assert "reasoning_model" in b0
+        assert "fallback_provider_ids" in b0
+
+        r1 = client.put(
+            "/v1/hq-agent/config",
+            headers=headers,
+            json={
+                "reasoning_model": "deepseek::deepseek-reasoner",
+                "fallback_provider_ids": ["deepseek", "ollama"],
+                "autonomy": {
+                    "mode": "guarded",
+                    "max_reflexion_retries": 4,
+                    "allow_tier2_without_ask": False,
+                },
+            },
+        )
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["reasoning_model"] == "deepseek::deepseek-reasoner"
+        assert b1["fallback_provider_ids"] == ["deepseek", "ollama"]
+        assert b1["autonomy"]["mode"] == "guarded"
+        assert b1["autonomy"]["max_reflexion_retries"] == 4
+        assert b1["autonomy"]["allow_tier2_without_ask"] is False
+        assert b1["autonomy"]["hard_block_destructive"] is True
+
+        # Seed a decision record and verify GET /v1/hq-agent/decisions
+        db_path = tmp_path / "state" / "hq_agent.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS autonomous_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT '',
+                risk_tier TEXT NOT NULL DEFAULT '',
+                tool_name TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO autonomous_decisions (session_id, kind, risk_tier, tool_name, summary, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("hq_test1", "tier3_hard_block", "tier3_critical", "run_command", "rm -rf /", "blocked", "2026-12-25T15:00:00Z"),
+        )
+        conn.commit()
+        conn.close()
+
+        rd = client.get("/v1/hq-agent/decisions?session_id=hq_test1&limit=10", headers=headers)
+        assert rd.status_code == 200
+        decs = rd.json()["decisions"]
+        assert len(decs) == 1
+        assert decs[0]["kind"] == "tier3_hard_block"
+        assert decs[0]["risk_tier"] == "tier3_critical"

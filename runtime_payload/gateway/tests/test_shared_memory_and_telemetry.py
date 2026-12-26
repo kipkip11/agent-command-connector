@@ -195,3 +195,45 @@ async def test_telemetry_tracker_exact_and_estimated_metrics(tmp_path: Path):
     r_sys = client.get("/v1/telemetry/system", headers=hdr)
     assert r_sys.status_code == 200
     assert r_sys.json()["system_avg_tps"] > 0
+
+
+def test_memory_hub_sqlite_vec_hybrid_search(tmp_path: Path):
+    app, rt, proj = _make_app(tmp_path)
+    try:
+        assert rt.memory_hub._vec_enabled is True
+        f_old = rt.memory_hub.save_fact(
+            topic="ndms-login",
+            fact="Màn hình đăng nhập cũ bị nền trắng đè lên chữ trắng ở ô mật khẩu.",
+            scope="workspace",
+            workspace_cwd=str(proj),
+        )
+        f_new = rt.memory_hub.save_fact(
+            topic="ndms-login",
+            fact="Đã sửa lỗi ô mật khẩu đăng nhập NDMS Pro hiển thị dấu sao và chữ sáng.",
+            scope="workspace",
+            workspace_cwd=str(proj),
+        )
+        rt.memory_hub.save_fact(
+            topic="other-proj",
+            fact="Ghi chú mật khẩu đăng nhập của dự án khác không được lẫn vào đây.",
+            scope="workspace",
+            workspace_cwd=str(tmp_path / "other"),
+        )
+        # Accent-stripped Vietnamese query hits via sqlite-vec even though FTS5 misses exact diacritics
+        hits = rt.memory_hub.recall_facts(
+            query="mat khau dang nhap",
+            workspace_cwd=str(proj),
+            limit=5,
+        )
+        ids = [h["fact_id"] for h in hits]
+        assert f_new["fact_id"] in ids
+        assert f_old["fact_id"] not in ids  # superseded excluded
+        assert len(hits) == 1  # workspace isolation intact
+
+        assert rt.memory_hub.delete_fact(int(f_new["fact_id"])) is True
+        assert rt.memory_hub.recall_facts(query="mat khau dang nhap", workspace_cwd=str(proj)) == []
+    finally:
+        rt.memory_hub.close()
+        rt.store.close()
+        rt.auth_store.close()
+        rt.fleet_store.close()

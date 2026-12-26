@@ -95,6 +95,40 @@ def _file_uri_to_path(uri: str) -> str:
     return raw
 
 
+_MAC_TMPDIR_RE = re.compile(r"^(?:/private)?/var/folders/[^/]+/[^/]+/T$", re.IGNORECASE)
+_WIN_TMPDIR_RE = re.compile(r"^[a-zA-Z]:/Users/[^/]+/AppData/Local/Temp$", re.IGNORECASE)
+
+
+def _is_ephemeral_proxy_path(raw_path: str) -> bool:
+    norm = _file_uri_to_path(raw_path).replace("\\", "/").rstrip("/")
+    if not norm:
+        return False
+    low = norm.lower()
+    if "/.switch-google/agy-proxy" in low or "/.switch-google/agy-profiles" in low:
+        return True
+    if low in ("/tmp", "/private/tmp"):
+        return True
+    if _MAC_TMPDIR_RE.match(norm) or _WIN_TMPDIR_RE.match(norm):
+        return True
+    return False
+
+
+def is_ephemeral_proxy_workspace(raw_uris_or_cwd: str) -> bool:
+    """Returns True when a session workspace belongs solely to an ephemeral LLM proxy (e.g. switch-google)."""
+    raw = (raw_uris_or_cwd or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        try:
+            decoded = json.loads(raw)
+            if isinstance(decoded, list):
+                items = [str(u).strip() for u in decoded if str(u).strip()]
+                return bool(items) and all(_is_ephemeral_proxy_path(u) for u in items)
+        except json.JSONDecodeError:
+            pass
+    return _is_ephemeral_proxy_path(raw)
+
+
 def _pick_best_workspace(raw_uris: str, roots: list[Path]) -> str:
     if not raw_uris:
         return ""
@@ -720,8 +754,11 @@ class AntigravityAdapter(AcpAdapterBase):
 
         for item in acp_sessions:
             sid = str(item.get("session_id") or "")
-            if sid:
-                merged[sid] = item
+            if not sid:
+                continue
+            if is_ephemeral_proxy_workspace(str(item.get("cwd") or "")):
+                continue
+            merged[sid] = item
 
         for item in ide_sessions:
             sid = str(item.get("session_id") or "")
@@ -791,7 +828,10 @@ class AntigravityAdapter(AcpAdapterBase):
                 sid = str(r["conversation_id"] or "").strip()
                 if not sid:
                     continue
-                proj_cwd = _pick_best_workspace(str(r["workspace_uris"] or ""), self._config.workspace_roots)
+                raw_uris = str(r["workspace_uris"] or "")
+                if is_ephemeral_proxy_workspace(raw_uris):
+                    continue
+                proj_cwd = _pick_best_workspace(raw_uris, self._config.workspace_roots)
                 if norm_filter and proj_cwd != norm_filter:
                     continue
                 title = str(r["title"] or r["preview"] or sid).strip()

@@ -1080,6 +1080,8 @@ class GroupOrchestrator:
                 title=f"Group {room_id}",
                 cwd=default_cwd,
                 status="idle",
+                hidden=True,
+                source="group",
             )
 
         start_seq = await self._rt.bus.latest_seq(sid)
@@ -1089,6 +1091,8 @@ class GroupOrchestrator:
             title="",
             cwd=default_cwd,
             status="running",
+            hidden=True,
+            source="group",
         )
         await adapter.start_prompt(sid, prompt, cwd=default_cwd)
 
@@ -1189,7 +1193,13 @@ class GroupOrchestrator:
                 path="/v1/sessions",
                 query="",
                 headers=headers,
-                body=json.dumps({"engine": effective_engine, "cwd": remote_cwd, "title": f"Group {room_id}"}).encode("utf-8"),
+                body=json.dumps({
+                    "engine": effective_engine,
+                    "cwd": remote_cwd,
+                    "title": f"Group {room_id}",
+                    "hidden": True,
+                    "source": "group",
+                }).encode("utf-8"),
                 timeout=35.0,
                 override_bearer_token=override_tok,
             )

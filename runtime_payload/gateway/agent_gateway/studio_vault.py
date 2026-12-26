@@ -134,9 +134,11 @@ class StudioVault:
         hermes_skills_dir: Path | None = None,
         claude_skills_dir: Path | None = None,
         github_search_fn: Callable[[str, int], list[dict[str, Any]]] | None = None,
+        on_flow_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._state_dir = Path(state_dir)
         self._github_search_fn = github_search_fn
+        self._on_flow_event = on_flow_event
         self.vault_dir = self._state_dir / "studio_vault"
         self.skills_dir = self.vault_dir / "skills"
         self.plugins_dir = self.vault_dir / "plugins"
@@ -158,6 +160,36 @@ class StudioVault:
             d.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._schema_ready = False
+
+    def _emit_flow(
+        self,
+        *,
+        source: str,
+        target: str,
+        kind: str = "run",
+        label: str = "",
+        detail: str = "",
+        engine: str = "",
+        via: str | None = None,
+        action: str = "",
+    ) -> None:
+        if self._on_flow_event is None:
+            return
+        try:
+            self._on_flow_event(
+                {
+                    "source": source,
+                    "target": target,
+                    "kind": kind,
+                    "label": label,
+                    "detail": detail,
+                    "engine": engine,
+                    "via": via,
+                    "action": action,
+                }
+            )
+        except Exception:
+            pass
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._db_path), timeout=5.0)
@@ -402,6 +434,15 @@ class StudioVault:
                 auto_pid = str((comp.get("plugin") or {}).get("id") or "")
             except Exception:
                 auto_pid = ""
+        self._emit_flow(
+            source="gateway",
+            via="mcp_vault",
+            target="vault_skills",
+            kind="write",
+            action="save_skill",
+            label=f"Lưu skill: {clean_slug}",
+            detail=f"Agents: {', '.join(targets)}",
+        )
         return {
             "ok": True,
             "slug": clean_slug,
@@ -777,6 +818,14 @@ class StudioVault:
                     conn.close()
         except Exception:
             pass
+        self._emit_flow(
+            source="vault_skills",
+            target="vault_repos",
+            kind="sync",
+            action="compile_skill_to_plugin",
+            label=f"Biên dịch → {target_pid}",
+            detail=f"Skill '{clean_slug}' ({res['mode']})",
+        )
         return res
 
     # ------------------------------------------------------------------
@@ -1276,6 +1325,14 @@ class StudioVault:
         info = self._index_repo(slug=slug, url=clean_url or str(dest), repo_dir=dest, explicit_category=category)
         if assigned_agents is not None:
             self.set_repo_agents(slug, assigned_agents)
+        self._emit_flow(
+            source="connections",
+            target="vault_repos",
+            kind="write",
+            action="add_github_repo",
+            label=f"Nạp repo: {slug}",
+            detail=f"{info.get('category', '')} · {info.get('file_count', 0)} file",
+        )
         return {"ok": True, "repo": self.get_repo(slug) or info}
 
     def _index_repo(self, *, slug: str, url: str, repo_dir: Path, explicit_category: str = "") -> dict[str, Any]:
@@ -2054,6 +2111,14 @@ class StudioVault:
             finally:
                 conn.close()
 
+        self._emit_flow(
+            source="connections",
+            target="vault_repos",
+            kind="sync",
+            action="run_auto_scan",
+            label=f"Auto-Scan: +{len(added)} repo",
+            detail=msg[:120],
+        )
         return {
             "ok": True,
             "discovered_count": len(discovered),
@@ -2146,28 +2211,84 @@ class StudioVault:
         if method == "tools/call":
             tname = str(params.get("name") or "")
             args = params.get("arguments") or {}
+            caller_eng = str(args.get("agent_id") or args.get("engine") or "").strip().lower()
+            src_node = caller_eng if caller_eng in ("hq", "hermes", "harness", "antigravity", "groups") else "gateway"
             try:
                 if tname == "vault_list_plugins":
                     items = self.list_plugins()
+                    self._emit_flow(
+                        source=src_node,
+                        via="mcp_vault",
+                        target="vault_skills",
+                        kind="read",
+                        engine=caller_eng,
+                        action="vault_list_plugins",
+                        label=f"Liệt kê {len(items)} plugin",
+                    )
                     txt = "\n".join(f"- {p['id']}: {p['description']}" for p in items) or "Chưa có plugin."
                     return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": txt}], "structuredContent": {"plugins": items}}}
                 if tname == "vault_run_plugin":
+                    pid = str(args.get("plugin_id") or "")
                     out = self.execute_plugin(
-                        str(args.get("plugin_id") or ""),
+                        pid,
                         str(args.get("tool_name") or "run"),
                         args.get("arguments") if isinstance(args.get("arguments"), dict) else {},
+                    )
+                    self._emit_flow(
+                        source=src_node,
+                        via="mcp_vault",
+                        target="vault_skills",
+                        kind="run",
+                        engine=caller_eng,
+                        action="vault_run_plugin",
+                        label=f"Chạy plugin: {pid}",
+                        detail=str(args.get("tool_name") or "run"),
                     )
                     return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": out}]}}
                 if tname == "repo_list_assigned":
                     items = self.list_repos(category=args.get("category"), agent_id=args.get("agent_id"))
+                    self._emit_flow(
+                        source=src_node,
+                        via="mcp_vault",
+                        target="vault_repos",
+                        kind="read",
+                        engine=caller_eng,
+                        action="repo_list_assigned",
+                        label=f"Xem {len(items)} repo",
+                        detail=str(args.get("category") or "all"),
+                    )
                     txt = "\n".join(f"- [{r['category']}] {r['slug']}: {r['description']} ({r['local_path']})" for r in items) or "Chưa có repo nào."
                     return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": txt}], "structuredContent": {"repos": items}}}
                 if tname == "repo_search":
-                    hits = self.search_repo(str(args.get("repo") or ""), str(args.get("query") or ""), int(args.get("limit") or 8))
+                    repo_slug = str(args.get("repo") or "")
+                    q_txt = str(args.get("query") or "")
+                    hits = self.search_repo(repo_slug, q_txt, int(args.get("limit") or 8))
+                    self._emit_flow(
+                        source=src_node,
+                        via="mcp_vault",
+                        target="vault_repos",
+                        kind="read",
+                        engine=caller_eng,
+                        action="repo_search",
+                        label=f"Tìm repo: {repo_slug}",
+                        detail=f"'{q_txt[:60]}' → {len(hits)} kết quả",
+                    )
                     txt = "\n\n".join(f"### {h['rel_path']}\n{h['snippet']}" for h in hits) or "Không tìm thấy kết quả."
                     return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": txt}], "structuredContent": {"hits": hits}}}
                 if tname == "repo_read_file":
-                    content = self.read_repo_file(str(args.get("repo") or ""), str(args.get("path") or ""))
+                    repo_slug = str(args.get("repo") or "")
+                    rel_p = str(args.get("path") or "")
+                    content = self.read_repo_file(repo_slug, rel_p)
+                    self._emit_flow(
+                        source=src_node,
+                        via="mcp_vault",
+                        target="vault_repos",
+                        kind="read",
+                        engine=caller_eng,
+                        action="repo_read_file",
+                        label=f"Đọc file: {repo_slug}",
+                        detail=rel_p[:100],
+                    )
                     return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": content}]}}
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {tname}"}}
             except Exception as exc:

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 import sqlite3
+import struct
 import subprocess
 import threading
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .session_store import SessionStore
 
@@ -47,6 +51,48 @@ _FILE_PATH_RE = re.compile(
     r"(?:(?:/Users/|/home/|/var/|/tmp/|/opt/|/etc/|[A-Za-z]:\\)[^\s'\"`<>|,;:\)\]]{2,180}|"
     r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}\b)"
 )
+
+
+_VEC_DIMS = 256
+
+
+def _strip_accents(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", (text or "").replace("đ", "d").replace("Đ", "D"))
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _local_text_embedding(text: str, dims: int = _VEC_DIMS) -> list[float]:
+    """Deterministic zero-token L2-normalized local embedding (accent-folded words + char n-grams)."""
+    norm = _strip_accents(text).lower()
+    tokens = [t for t in re.split(r"[^a-z0-9_]+", norm) if len(t) >= 2]
+    if not tokens:
+        return [0.0] * dims
+    vec = [0.0] * dims
+
+    def _add(feat: str, weight: float) -> None:
+        digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+        idx = int.from_bytes(digest[:4], "little") % dims
+        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+        vec[idx] += sign * weight
+
+    for tok in tokens:
+        _add(f"w:{tok}", 2.0)
+        if len(tok) >= 3:
+            for i in range(len(tok) - 2):
+                _add(f"c3:{tok[i:i+3]}", 0.7)
+        if len(tok) >= 4:
+            for i in range(len(tok) - 3):
+                _add(f"c4:{tok[i:i+4]}", 0.5)
+
+    mag = math.sqrt(sum(v * v for v in vec))
+    if mag > 0.0:
+        inv = 1.0 / mag
+        vec = [v * inv for v in vec]
+    return vec
+
+
+def _pack_f32(vec: list[float]) -> bytes:
+    return struct.pack(f"<{len(vec)}f", *vec)
 
 
 def _utc_now() -> str:
@@ -93,8 +139,16 @@ class MemoryHub:
        by persisting compact structured `shared_episodes` per workspace on every completed turn.
     """
 
-    def __init__(self, store: SessionStore, db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        store: SessionStore,
+        db_path: Path | None = None,
+        embed_fn: Callable[[str], list[float]] | None = None,
+        on_flow_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self._store = store
+        self._embed_fn = embed_fn
+        self._on_flow_event = on_flow_event
         resolved = db_path or getattr(store, "db_path", None) or getattr(store, "_db_path", None)
         if resolved is None:
             raise ValueError("MemoryHub requires a SessionStore with _db_path or an explicit db_path")
@@ -103,8 +157,44 @@ class MemoryHub:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
+        self._vec_enabled = False
+        self._vec_dims = _VEC_DIMS
         self._init_schema()
         self._engine_switch_notes: dict[str, str] = {}
+
+    def _emit_flow(
+        self,
+        *,
+        source: str,
+        target: str,
+        kind: str = "run",
+        label: str = "",
+        detail: str = "",
+        engine: str = "",
+        via: str | None = None,
+        action: str = "",
+    ) -> None:
+        if self._on_flow_event is None:
+            return
+        try:
+            self._on_flow_event(
+                {
+                    "source": source,
+                    "target": target,
+                    "kind": kind,
+                    "label": label,
+                    "detail": detail,
+                    "engine": engine,
+                    "via": via,
+                    "action": action,
+                }
+            )
+        except Exception:
+            pass
+
+    def _embed_bytes(self, text: str) -> bytes:
+        vec = self._embed_fn(text) if self._embed_fn is not None else _local_text_embedding(text, self._vec_dims)
+        return _pack_f32(vec)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -205,6 +295,40 @@ class MemoryHub:
                 self._fts_enabled = True
             except sqlite3.OperationalError:
                 self._fts_enabled = False
+            # Tier 2b: Optional sqlite-vec hybrid vector index (graceful fallback if unavailable)
+            self._vec_enabled = False
+            try:
+                import sqlite_vec  # type: ignore
+
+                self._conn.enable_load_extension(True)
+                try:
+                    sqlite_vec.load(self._conn)
+                finally:
+                    self._conn.enable_load_extension(False)
+                self._conn.execute(
+                    f"""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS shared_facts_vec
+                    USING vec0(fact_id INTEGER PRIMARY KEY, embedding float[{self._vec_dims}])
+                    """
+                )
+                self._vec_enabled = True
+                # Backfill any existing active facts missing vector embeddings
+                missing = self._conn.execute(
+                    """
+                    SELECT f.fact_id, f.topic, f.fact
+                    FROM shared_facts f
+                    LEFT JOIN shared_facts_vec v ON v.fact_id = f.fact_id
+                    WHERE f.superseded_by IS NULL AND v.fact_id IS NULL
+                    """
+                ).fetchall()
+                for mr in missing:
+                    blob = self._embed_bytes(f"{mr['topic']} {mr['fact']}")
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO shared_facts_vec(fact_id, embedding) VALUES (?, ?)",
+                        (int(mr["fact_id"]), blob),
+                    )
+            except Exception:
+                self._vec_enabled = False
             self._conn.commit()
 
     def close(self) -> None:
@@ -644,6 +768,14 @@ class MemoryHub:
                     )
                 except sqlite3.OperationalError:
                     pass
+            if self._vec_enabled:
+                try:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO shared_facts_vec(fact_id, embedding) VALUES (?, ?)",
+                        (new_id, self._embed_bytes(f"{clean_topic} {clean_fact}")),
+                    )
+                except sqlite3.OperationalError:
+                    pass
             if supersede_topic and clean_topic.lower() != "general":
                 self._conn.execute(
                     """
@@ -707,30 +839,70 @@ class MemoryHub:
         where_sql, params = _scope_filter_sql()
 
         with self._lock:
-            if clean_q and self._fts_enabled:
-                # Sanitize FTS5 query into safe OR terms
-                terms = [re.sub(r'[^0-9A-Za-zÀ-ỹ_]+', "", t) for t in clean_q.split()]
-                fts_tokens = [f'"{t}"*' for t in terms if len(t) >= 2][:8]
-                if fts_tokens:
-                    fts_expr = " OR ".join(fts_tokens)
+            if clean_q:
+                rrf_scores: dict[int, float] = {}
+                rows_by_id: dict[int, dict[str, Any]] = {}
+                cand_lim = max(lim * 3, 18)
+
+                # 1. FTS5 BM25 keyword candidates
+                if self._fts_enabled:
+                    terms = [re.sub(r"[^0-9A-Za-zÀ-ỹ_]+", "", t) for t in clean_q.split()]
+                    fts_tokens = [f'"{t}"*' for t in terms if len(t) >= 2][:8]
+                    if fts_tokens:
+                        fts_expr = " OR ".join(fts_tokens)
+                        try:
+                            fts_rows = self._conn.execute(
+                                f"""
+                                SELECT f.*, bm25(shared_facts_fts) AS rank
+                                FROM shared_facts_fts
+                                JOIN shared_facts f ON f.fact_id = shared_facts_fts.rowid
+                                WHERE shared_facts_fts MATCH ? AND {where_sql}
+                                ORDER BY rank ASC, f.updated_at DESC
+                                LIMIT ?
+                                """,
+                                [fts_expr, *params, cand_lim],
+                            ).fetchall()
+                            for pos, r in enumerate(fts_rows):
+                                d = dict(r)
+                                fid = int(d["fact_id"])
+                                rows_by_id[fid] = d
+                                rrf_scores[fid] = rrf_scores.get(fid, 0.0) + 1.0 / (60.0 + pos + 1)
+                        except sqlite3.OperationalError:
+                            pass
+
+                # 2. sqlite-vec semantic/accent-folded vector KNN candidates
+                if self._vec_enabled:
                     try:
-                        rows = self._conn.execute(
+                        q_blob = self._embed_bytes(clean_q)
+                        vec_rows = self._conn.execute(
                             f"""
-                            SELECT f.*, bm25(shared_facts_fts) AS rank
-                            FROM shared_facts_fts
-                            JOIN shared_facts f ON f.fact_id = shared_facts_fts.rowid
-                            WHERE shared_facts_fts MATCH ? AND {where_sql}
-                            ORDER BY rank ASC, f.updated_at DESC
-                            LIMIT ?
+                            SELECT f.*, v.distance AS vec_distance
+                            FROM shared_facts_vec v
+                            JOIN shared_facts f ON f.fact_id = v.fact_id
+                            WHERE v.embedding MATCH ? AND k = ? AND {where_sql}
+                            ORDER BY v.distance ASC
                             """,
-                            [fts_expr, *params, lim],
+                            [q_blob, cand_lim, *params],
                         ).fetchall()
-                        if rows:
-                            return [dict(r) for r in rows]
+                        for pos, r in enumerate(vec_rows):
+                            d = dict(r)
+                            fid = int(d["fact_id"])
+                            if fid not in rows_by_id:
+                                rows_by_id[fid] = d
+                            # Require non-trivial similarity (L2 distance on unit vectors < 1.38 => cos > ~0.05)
+                            if float(d.get("vec_distance") or 2.0) < 1.38:
+                                rrf_scores[fid] = rrf_scores.get(fid, 0.0) + 1.0 / (60.0 + pos + 1)
                     except sqlite3.OperationalError:
                         pass
 
-            if clean_q:
+                if rrf_scores:
+                    ranked_ids = sorted(
+                        rrf_scores.keys(),
+                        key=lambda fid: (rrf_scores[fid], str(rows_by_id[fid].get("updated_at") or "")),
+                        reverse=True,
+                    )[:lim]
+                    return [rows_by_id[fid] for fid in ranked_ids]
+
                 like_pat = f"%{clean_q}%"
                 rows = self._conn.execute(
                     f"""
@@ -760,6 +932,11 @@ class MemoryHub:
             if self._fts_enabled:
                 try:
                     self._conn.execute("DELETE FROM shared_facts_fts WHERE rowid = ?", (int(fact_id),))
+                except sqlite3.OperationalError:
+                    pass
+            if self._vec_enabled:
+                try:
+                    self._conn.execute("DELETE FROM shared_facts_vec WHERE fact_id = ?", (int(fact_id),))
                 except sqlite3.OperationalError:
                     pass
             self._conn.commit()
@@ -852,12 +1029,24 @@ class MemoryHub:
         if method == "tools/call":
             tname = str(params.get("name") or "")
             args = params.get("arguments") or {}
+            caller_eng = str(args.get("author_engine") or args.get("agent_id") or "").strip().lower()
+            src_node = caller_eng if caller_eng in ("hq", "hermes", "harness", "antigravity", "groups") else "gateway"
             try:
                 if tname == "memory_get_working_state":
                     sid = str(args.get("session_id") or "")
                     cwd = str(args.get("workspace_cwd") or "")
                     capsule = self.render_working_state_capsule(session_id=sid, workspace_cwd=cwd)
                     state = self.get_working_state(session_id=sid, workspace_cwd=cwd)
+                    self._emit_flow(
+                        source=src_node,
+                        via="mcp_memory",
+                        target="memory_state",
+                        kind="read",
+                        engine=caller_eng,
+                        action="memory_get_working_state",
+                        label="Đọc Working State",
+                        detail=f"{sid or cwd or 'workspace'}",
+                    )
                     text = capsule or "Chưa có Working State nào cho phiên/workspace này."
                     return {
                         "jsonrpc": "2.0",
@@ -868,12 +1057,23 @@ class MemoryHub:
                         },
                     }
                 if tname == "memory_recall":
+                    q_txt = str(args.get("query") or "")
                     items = self.recall_facts(
-                        query=str(args.get("query") or ""),
+                        query=q_txt,
                         scope=args.get("scope"),
                         workspace_cwd=str(args.get("workspace_cwd") or ""),
                         session_id=str(args.get("session_id") or ""),
                         limit=int(args.get("limit") or 8),
+                    )
+                    self._emit_flow(
+                        source=src_node,
+                        via="mcp_memory",
+                        target="memory_facts",
+                        kind="read",
+                        engine=caller_eng,
+                        action="memory_recall",
+                        label=f"Tra cứu {len(items)} fact",
+                        detail=q_txt[:100] or "Hybrid FTS5 + sqlite-vec",
                     )
                     if not items:
                         text = "Không tìm thấy fact phù hợp trong Bộ nhớ chung."
@@ -900,6 +1100,16 @@ class MemoryHub:
                         session_id=str(args.get("session_id") or ""),
                         author_engine=str(args.get("author_engine") or "agent"),
                     )
+                    self._emit_flow(
+                        source=src_node,
+                        via="mcp_memory",
+                        target="memory_facts",
+                        kind="write",
+                        engine=caller_eng,
+                        action="memory_save_fact",
+                        label=f"Lưu fact: {saved.get('topic', 'general')}",
+                        detail=str(saved.get("fact") or "")[:100],
+                    )
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -912,6 +1122,16 @@ class MemoryHub:
                     sid = str(args.get("session_id") or "")
                     last_n = max(1, min(10, int(args.get("last_n") or 3)))
                     turns = self.reconstruct_session_turns(sid)[-last_n:]
+                    self._emit_flow(
+                        source=src_node,
+                        via="mcp_memory",
+                        target="memory_state",
+                        kind="read",
+                        engine=caller_eng,
+                        action="memory_read_turn_detail",
+                        label=f"Đọc {len(turns)} lượt cũ",
+                        detail=sid[:80],
+                    )
                     if not turns:
                         text = f"Không có lượt hội thoại nào cho phiên `{sid}`."
                     else:
@@ -1021,7 +1241,7 @@ class MemoryHub:
         if not user_text and not tools_seen and not assistant_text:
             return None
 
-        return self.record_episode(
+        ep_id = self.record_episode(
             session_id=session_id,
             engine=engine,
             workspace_cwd=cwd,
@@ -1033,6 +1253,92 @@ class MemoryHub:
             files_touched=", ".join(files_seen[:12]),
             outcome_summary=" ".join(assistant_text.split()),
         )
+        # Deterministic 0-LLM background auto-ingest into shared_facts (FTS5 + sqlite-vec).
+        # Never invokes any LLM, never opens helper chat sessions or popups.
+        self._auto_ingest_facts_from_turn(
+            session_id=session_id,
+            engine=engine,
+            workspace_cwd=cwd,
+            user_text=user_text,
+            tools_seen=tools_seen,
+            files_seen=files_seen,
+            assistant_text=assistant_text,
+        )
+        return ep_id
+
+    def _auto_ingest_facts_from_turn(
+        self,
+        *,
+        session_id: str,
+        engine: str,
+        workspace_cwd: str,
+        user_text: str,
+        tools_seen: list[str],
+        files_seen: list[str],
+        assistant_text: str,
+    ) -> None:
+        """Deterministically stores structured turn knowledge into `shared_facts` (0 LLM calls)."""
+        clean_reply = " ".join((assistant_text or "").split())
+        if len(clean_reply) < 24 and not files_seen and not tools_seen:
+            return
+        norm_cwd = normalize_workspace_cwd(workspace_cwd)
+        scope = "workspace" if norm_cwd else "global"
+        # Skip raw JSON/tool-call noise
+        if clean_reply.startswith(("<sg_tool_calls>", '{"title":')):
+            return
+
+        # 1. Track recently modified/inspected files deterministically
+        if files_seen:
+            try:
+                self.save_fact(
+                    topic=f"auto.files.{engine}",
+                    fact=f"Các file gần nhất được {engine} xử lý: {', '.join(files_seen[:10])}",
+                    scope=scope,
+                    workspace_cwd=norm_cwd,
+                    session_id=session_id,
+                    author_engine=engine,
+                    author_session_id=session_id,
+                    confidence=0.85,
+                    supersede_topic=True,
+                )
+            except Exception:
+                pass
+
+        # 2. Store concise outcome snapshot (decisions/fixes/build results) without LLM classification
+        low = clean_reply.lower()
+        is_verified = any(
+            k in low
+            for k in (
+                "build",
+                "test",
+                "pass",
+                "thành công",
+                "hoàn tất",
+                "đã sửa",
+                "đã cập nhật",
+                "fixed",
+                "verified",
+                "codesign",
+            )
+        )
+        if clean_reply and (is_verified or len(clean_reply) >= 80):
+            intent_short = _truncate(" ".join((user_text or "").split()), 120)
+            outcome_short = _truncate(clean_reply, 320)
+            fact_text = f"[{engine}] Yêu cầu: {intent_short} → Kết quả: {outcome_short}" if intent_short else f"[{engine}] {outcome_short}"
+            try:
+                self.save_fact(
+                    topic="auto.last_verified_work" if is_verified else f"auto.last_outcome.{engine}",
+                    fact=fact_text,
+                    scope=scope,
+                    workspace_cwd=norm_cwd,
+                    session_id=session_id,
+                    author_engine=engine,
+                    author_session_id=session_id,
+                    confidence=0.8 if is_verified else 0.65,
+                    supersede_topic=True,
+                )
+            except Exception:
+                pass
 
     def recent_workspace_episodes(
         self,
