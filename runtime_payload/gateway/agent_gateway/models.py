@@ -98,6 +98,7 @@ class AttachmentRef(BaseModel):
     mime_type: str = "application/octet-stream"
     size_bytes: int = 0
     is_image: bool = False
+    url: str = ""
 
 
 class SendPromptRequest(BaseModel):
@@ -212,8 +213,8 @@ class ChangePasswordRequest(BaseModel):
 
 
 class DeviceEnrollRequest(BaseModel):
-    username: str = Field(min_length=1, max_length=64)
-    password: str = Field(min_length=1, max_length=128)
+    username: str = Field(default="", max_length=64)
+    password: str = Field(default="", max_length=128)
     machine_id: str = Field(default="", max_length=80)
     machine_name: str = Field(default="", max_length=80)
     os: str = Field(default="", max_length=40)

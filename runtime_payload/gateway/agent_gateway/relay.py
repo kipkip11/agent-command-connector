@@ -621,7 +621,7 @@ class RelaySpokeClient:
                 user_agent_header="AgentCommandSpoke/1.0",
                 ping_interval=25,
                 ping_timeout=45,
-                max_size=16 * 1024 * 1024,
+                max_size=40 * 1024 * 1024,
             ) as ws:
                 async def _send_json(payload: dict[str, Any]) -> None:
                     raw = json.dumps(payload, separators=(",", ":"))

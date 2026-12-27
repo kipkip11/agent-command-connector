@@ -5,11 +5,28 @@ import contextlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
 import uuid
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote
+
+_VISION_IMG_RE = re.compile(r"\[HQ_VISION_IMAGE:([^\]]+)\]")
+
+
+def _rewrite_vision_image_markers(text: str) -> str:
+    if "[HQ_VISION_IMAGE:" not in text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        raw_path = match.group(1).strip()
+        if not raw_path:
+            return match.group(0)
+        return f"\n![Ảnh chụp từ Agent](/v1/media/file?path={quote(raw_path, safe='')})\n"
+
+    return _VISION_IMG_RE.sub(_repl, text)
 
 logger = logging.getLogger("agent_gateway.acp")
 
@@ -485,6 +502,7 @@ class AcpAdapterBase:
         if kind == "agent_message_chunk":
             text = extract_acp_text_blocks(update.get("content"))
             if text:
+                text = _rewrite_vision_image_markers(text)
                 if metrics is not None and text.strip():
                     n = len(text.strip())
                     metrics["assistant_chars"] = metrics.get("assistant_chars", 0) + n

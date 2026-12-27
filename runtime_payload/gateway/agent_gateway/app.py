@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, quote
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from . import __version__
 from .acp_client import AcpSessionBusyError, is_acp_auth_or_connection_error
@@ -1163,13 +1163,29 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.post("/v1/auth/device-enroll")
-    async def auth_device_enroll(req: DeviceEnrollRequest, request: Request) -> dict[str, Any]:
+    async def auth_device_enroll(
+        req: DeviceEnrollRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         try:
-            user = rt.auth_store.authenticate(
-                username=req.username,
-                password=req.password,
-                rate_key=_client_ip(request),
-            )
+            user: dict[str, Any] | None = None
+            raw_tok = _extract_bearer(authorization, None)
+            if raw_tok.startswith("usr_"):
+                principal = rt.auth_store.resolve_session(raw_tok)
+                if principal is not None:
+                    user = rt.auth_store.get_user(principal.user_id)
+            if user is None:
+                if not req.username.strip() or not req.password:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Cần đăng nhập Bearer token hợp lệ hoặc cung cấp username & password.",
+                    )
+                user = rt.auth_store.authenticate(
+                    username=req.username,
+                    password=req.password,
+                    rate_key=_client_ip(request),
+                )
             enrolled = rt.auth_store.enroll_device(
                 owner_user_id=user["user_id"],
                 machine_id=req.machine_id or req.hostname or req.machine_name,
@@ -1944,7 +1960,82 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         events = [ev.model_dump() for ev in events_raw]
         return {"history": history, "events": events, "latest_seq": latest_seq}
 
-    @app.post("/v1/sessions/{engine}/{session_id}/attachments", dependencies=[Depends(require_admin)])
+    _SAFE_MEDIA_EXTS = {
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".svg", ".pdf",
+    }
+
+    def _is_allowed_media_path(target: Path) -> bool:
+        try:
+            resolved = target.resolve(strict=True)
+        except OSError:
+            return False
+        if not resolved.is_file():
+            return False
+        if resolved.suffix.lower() not in _SAFE_MEDIA_EXTS:
+            return False
+        state_root = rt.config.state_dir.resolve()
+        safe_roots = [
+            state_root / "attachments",
+            state_root / "screenshots",
+            state_root / "design_previews",
+            state_root / "reports",
+            state_root / "media",
+        ]
+        for root in safe_roots:
+            try:
+                resolved.relative_to(root.resolve())
+                return True
+            except ValueError:
+                pass
+        if ".agent-attachments" in resolved.parts:
+            return True
+        for extra_root in [Path.home() / "Development", Path("/tmp"), Path("/private/tmp")]:
+            try:
+                if extra_root.exists():
+                    resolved.relative_to(extra_root.resolve())
+                    return True
+            except ValueError:
+                pass
+        return False
+
+    @app.get("/v1/media/file", dependencies=[Depends(require_auth)])
+    async def get_media_file(path: str = Query(..., min_length=1)) -> FileResponse:
+        target = Path(path.strip())
+        if not target.is_absolute():
+            raise HTTPException(status_code=400, detail="Đường dẫn tệp không hợp lệ.")
+        if not _is_allowed_media_path(target):
+            raise HTTPException(status_code=403, detail="Không có quyền truy cập tệp này hoặc tệp không tồn tại.")
+        resolved = target.resolve(strict=True)
+        mime = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+        return FileResponse(resolved, media_type=mime, filename=resolved.name)
+
+    @app.get("/v1/sessions/{engine}/{session_id}/attachments/{att_id}", dependencies=[Depends(require_auth)])
+    async def get_session_attachment(
+        engine: EngineId,
+        session_id: str,
+        att_id: str,
+        cwd: str | None = Query(default=None),
+    ) -> FileResponse:
+        rt.adapter_for(engine)
+        safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", session_id).strip("._-") or "session"
+        safe_id = re.sub(r"[^A-Za-z0-9_-]+", "", att_id)
+        if not safe_id:
+            raise HTTPException(status_code=400, detail="Mã tệp không hợp lệ.")
+        candidates: list[Path] = []
+        resolved_cwd = _resolve_existing_cwd(cwd, fallback_to_default=True)
+        if resolved_cwd and Path(resolved_cwd).is_dir():
+            candidates.append(Path(resolved_cwd) / ".agent-attachments" / safe_sid)
+        candidates.append(rt.config.state_dir / "attachments" / safe_sid)
+        for base_dir in candidates:
+            if not base_dir.is_dir():
+                continue
+            for f in base_dir.iterdir():
+                if f.is_file() and f.name.startswith(f"{safe_id}_"):
+                    mime = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+                    return FileResponse(f, media_type=mime, filename=f.name[len(safe_id) + 1:])
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp đính kèm.")
+
+    @app.post("/v1/sessions/{engine}/{session_id}/attachments", dependencies=[Depends(require_auth)])
     async def upload_attachment(
         engine: EngineId,
         session_id: str,
@@ -1982,7 +2073,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         guessed_mime = mimetypes.guess_type(safe_name)[0]
         mime = guessed_mime or file.content_type or "application/octet-stream"
         ext = dest.suffix.lower()
-        is_image = mime.startswith("image/") or ext in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic"}
+        is_image = mime.startswith("image/") or ext in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp"}
         att = AttachmentRef(
             attachment_id=att_id,
             filename=safe_name,
@@ -1990,10 +2081,11 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             mime_type=mime,
             size_bytes=total,
             is_image=is_image,
+            url=f"/v1/media/file?path={quote(str(dest), safe='')}",
         )
         return {"ok": True, "attachment": att.model_dump()}
 
-    @app.post("/v1/sessions/{engine}/{session_id}/prompt", dependencies=[Depends(require_admin)])
+    @app.post("/v1/sessions/{engine}/{session_id}/prompt", dependencies=[Depends(require_auth)])
     async def send_prompt(
         engine: EngineId,
         session_id: str,
