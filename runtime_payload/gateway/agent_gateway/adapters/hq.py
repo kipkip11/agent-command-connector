@@ -129,7 +129,7 @@ def _default_hq_config() -> dict[str, Any]:
         "active_provider_id": "openai-custom",
         "active_model": "openai-custom::gpt-4.1-mini",
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
-        "max_turns": 40,
+        "max_turns": 80,
         "temperature": 0.2,
         "max_tokens": 8192,
         "compact_threshold_chars": 120000,
@@ -143,7 +143,7 @@ def _default_hq_config() -> dict[str, Any]:
             "hard_block_destructive": True,
             "max_reflexion_retries": 3,
             "max_plan_nudges": 3,
-            "max_autonomy_nudges": 2,
+            "max_autonomy_nudges": 4,
             "max_escalations": 1,
         },
         "providers": [
@@ -305,7 +305,7 @@ class HqAgentAdapter(AcpAdapterBase):
             "active_provider_id": str(cfg.get("active_provider_id") or ""),
             "active_model": str(cfg.get("active_model") or ""),
             "system_prompt": str(cfg.get("system_prompt") or DEFAULT_SYSTEM_PROMPT),
-            "max_turns": int(cfg.get("max_turns") or 40),
+            "max_turns": int(cfg.get("max_turns") or 80),
             "temperature": cfg.get("temperature", 0.2),
             "max_tokens": cfg.get("max_tokens", 8192),
             "compact_threshold_chars": int(cfg.get("compact_threshold_chars") or 120000),
@@ -1353,7 +1353,7 @@ class HqAgentAdapter(AcpAdapterBase):
             "hard_block_destructive": bool(src.get("hard_block_destructive", True)),
             "max_reflexion_retries": _clamp_int("max_reflexion_retries", 3, 1, 8),
             "max_plan_nudges": _clamp_int("max_plan_nudges", 3, 0, 6),
-            "max_autonomy_nudges": _clamp_int("max_autonomy_nudges", 2, 0, 4),
+            "max_autonomy_nudges": _clamp_int("max_autonomy_nudges", 4, 0, 6),
             "max_escalations": _clamp_int("max_escalations", 1, 0, 3),
         }
 

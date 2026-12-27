@@ -1011,9 +1011,13 @@ class AcpAdapterBase:
                     needs_final_report = (not has_any_reply) or (had_tools and not has_reply_after_tools)
                     if not needs_final_report:
                         break
-                    if stop_reason not in ("end_turn", "max_tokens", "max_turn_requests"):
+                    # If the engine explicitly exhausted max_turn_requests, it already emitted a
+                    # structured progress summary — never force redundant "write final report" loops.
+                    if stop_reason == "max_turn_requests":
                         break
-                    if attempt >= max_retries:
+                    if stop_reason not in ("end_turn", "max_tokens"):
+                        break
+                    if attempt >= min(max_retries, 1):
                         break
 
                     logger.warning(
@@ -1026,7 +1030,7 @@ class AcpAdapterBase:
                         metrics.get("chars_since_last_tool", 0),
                         metrics.get("thought_chars", 0),
                         attempt + 1,
-                        max_retries,
+                        min(max_retries, 1),
                     )
                     await self._bus.publish(
                         session_id,
@@ -1036,21 +1040,23 @@ class AcpAdapterBase:
                             "status": "running",
                             "run_id": run_id,
                             "message": (
-                                "AI đang tổng kết báo cáo sau lệnh vừa chạy…"
+                                "AI đang hoàn tất kết quả sau lệnh vừa chạy…"
                                 if had_tools and has_any_reply
                                 else "AI đang tiếp tục hoàn tất phản hồi…"
                             ),
                         },
                     )
+                    orig_hint = " ".join((prompt or "").strip().split())[:220]
+                    anchor = f" (Yêu cầu gốc: \"{orig_hint}\")" if orig_hint else ""
                     if had_tools and has_any_reply:
                         current_prompt = (
-                            "Bạn vừa thực thi xong công cụ rồi dừng giữa chừng mà chưa viết báo cáo kết quả cuối cùng "
-                            "cho người dùng. Hãy tổng kết rõ ràng những gì đã làm, trạng thái hiện tại và kết quả kiểm chứng."
+                            f"Bạn vừa chạy xong công cụ nhưng chưa xuất kết quả trả lời cuối cùng{anchor}. "
+                            "Nếu tác vụ còn bước dở hãy thực hiện nốt; nếu đã xong hãy trình bày ngắn gọn kết quả thật và bằng chứng kiểm chứng."
                         )
                     else:
                         current_prompt = (
-                            "Bạn vừa dừng giữa chừng mà chưa hoàn thành và chưa trả lời kết quả cho người dùng. "
-                            "Hãy tiếp tục thực hiện nốt công việc đang làm dở và viết báo cáo kết quả rõ ràng."
+                            f"Phản hồi vừa rồi bị ngắt trước khi hoàn tất{anchor}. "
+                            "Hãy tiếp tục hoàn thành yêu cầu trên bằng công cụ thực tế nếu cần và trả lời rõ ràng."
                         )
 
                 final_metrics = self._turn_metrics.get(session_id) or {}
@@ -1064,22 +1070,21 @@ class AcpAdapterBase:
                 if final_missing_reply and stop_reason in (
                     "end_turn",
                     "max_tokens",
-                    "max_turn_requests",
                 ):
-                    err_notice = (
-                        "AI vừa chạy xong công cụ nhưng dừng giữa chừng mà chưa xuất báo cáo cuối cùng sau khi tự động nối tiếp. "
-                        "Hãy gửi 'báo cáo kết quả' hoặc thử đổi model."
+                    fallback_notice = (
+                        "Phiên vừa chạy xong công cụ nhưng model hiện tại không trả văn bản cuối cùng. "
+                        "Tiến độ công cụ vẫn được lưu — hãy thử đổi model mạnh hơn hoặc gửi yêu cầu tiếp theo."
                         if final_metrics.get("tool_calls", 0) > 0 and final_metrics.get("assistant_chars", 0) > 0
                         else (
-                            "AI dừng giữa chừng nhưng chưa xuất nội dung trả lời sau khi tự động nối tiếp. "
-                            "Hãy gửi 'tiếp tục' hoặc thử đổi model."
+                            "Model hiện tại trả phản hồi rỗng sau khi tự động nối tiếp. "
+                            "Hãy thử kiểm tra lại API proxy/model đang chọn."
                         )
                     )
                     await self._bus.publish(
                         session_id,
                         self.engine_id,
                         "error",
-                        {"message": err_notice},
+                        {"message": fallback_notice},
                     )
                     await self._bus.publish(
                         session_id,

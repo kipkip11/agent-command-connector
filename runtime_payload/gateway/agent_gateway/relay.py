@@ -6,6 +6,7 @@ import gzip
 import json
 import logging
 import platform
+import random
 import secrets
 import socket
 import time
@@ -599,8 +600,9 @@ class RelaySpokeClient:
                 logger.warning("Relay connection to %s failed: %s", self.build_hub_ws_url(), exc)
             if self._stop_event.is_set():
                 break
+            jittered = max(0.3, delay * random.uniform(0.8, 1.25))
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=jittered)
             except asyncio.TimeoutError:
                 pass
             delay = min(delay * 2.0, 15.0)
