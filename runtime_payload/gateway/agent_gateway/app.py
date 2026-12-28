@@ -62,6 +62,7 @@ from .memory_hub import MemoryHub, is_quota_exhausted_error
 from .telemetry import TelemetryTracker
 from .browser_bridge import CdpBrowserBridge
 from .studio_vault import StudioVault, REPO_CATEGORIES
+from .aios_hub import AiosHub
 from .agent_roster import AgentRosterManager
 from .studio_ops import StudioOpsHub
 from .stream_bus import SessionStreamBus
@@ -96,6 +97,10 @@ class GatewayRuntime:
         self.studio_vault = StudioVault(
             self.config.state_dir,
             hermes_skills_dir=self.config.hermes_home / "skills",
+            on_flow_event=lambda p: self.flow_tracker.emit(**p),
+        )
+        self.aios_hub = AiosHub(
+            self.config.state_dir,
             on_flow_event=lambda p: self.flow_tracker.emit(**p),
         )
         self.agent_roster = AgentRosterManager(
@@ -185,6 +190,16 @@ class GatewayRuntime:
                     action="tool.call",
                     label=f"{engine_label}: {tname}",
                 )
+            elif "aios" in lower_t:
+                self.flow_tracker.emit(
+                    source=resolve_engine_node(engine),
+                    via="mcp_aios",
+                    target="aios_store",
+                    kind="write" if any(k in lower_t for k in ("create", "transition", "record", "log", "propose")) else "read",
+                    engine=engine,
+                    action="tool.call",
+                    label=f"{engine_label}: {tname}",
+                )
             return
         elif ev_type in ("message.delta", "thought.delta"):
             delta_txt = str(data.get("delta") or "")
@@ -232,6 +247,11 @@ class GatewayRuntime:
             )
         elif ev_type == "error":
             self.store.update_session_status(session_id, "idle")
+            err_detail = str(data.get("message") or data.get("error") or "")
+            try:
+                self.aios_hub.note_session_error(session_id, err_detail)
+            except Exception:
+                pass
             self.flow_tracker.emit(
                 source=resolve_engine_node(engine),
                 target="gateway",
@@ -239,7 +259,7 @@ class GatewayRuntime:
                 engine=engine,
                 action="error",
                 label=f"Lỗi phiên ({engine_label})",
-                detail=str(data.get("message") or data.get("error") or "")[:100],
+                detail=err_detail[:100],
             )
         elif ev_type == "done":
             self.store.update_session_status(session_id, "idle")
@@ -289,6 +309,18 @@ class GatewayRuntime:
                     label=f"Lưu Episode ({engine_label})",
                     detail=session_id[:40],
                 )
+            except Exception:
+                pass
+            try:
+                if self.aios_hub.is_auto_sessions_enabled():
+                    await asyncio.to_thread(
+                        self.aios_hub.finalize_session_turn,
+                        engine=engine,
+                        session_id=session_id,
+                        stop_reason=stop_reason,
+                        turn_metrics=turn_metrics_summary,
+                        model=str((session_meta or {}).get("model") or ""),
+                    )
             except Exception:
                 pass
             if stop_reason == "cancelled":
@@ -442,6 +474,13 @@ class GatewayRuntime:
                 try:
                     await asyncio.to_thread(
                         self.studio_vault.sync_vault_mcp_to_all_agents,
+                        gateway_port=self.config.port,
+                        api_token=self.config.api_token,
+                        hermes_home=self.config.hermes_home,
+                        dsh_home=self.config.dsh_home,
+                    )
+                    await asyncio.to_thread(
+                        self.aios_hub.sync_aios_mcp_to_all_agents,
                         gateway_port=self.config.port,
                         api_token=self.config.api_token,
                         hermes_home=self.config.hermes_home,
@@ -2145,10 +2184,32 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                 "attachments": [a.model_dump() for a in req.attachments],
             },
         )
+        prompt_for_agent = effective_prompt
+        try:
+            if rt.aios_hub.is_auto_sessions_enabled():
+                aios_ctx = await asyncio.to_thread(
+                    rt.aios_hub.ensure_session_task,
+                    engine=engine,
+                    session_id=session_id,
+                    cwd=resolved_cwd or "",
+                    title=raw_prompt[:110],
+                )
+                if aios_ctx.get("ok"):
+                    if aios_ctx.get("budget_blocked"):
+                        reason = str(aios_ctx.get("budget_reason") or "Vượt ngân sách AI-OS PRO của phiên.")
+                        rt.store.update_session_status(session_id, "idle")
+                        raise HTTPException(status_code=429, detail=f"AI-OS PRO Budget Gate chặn: {reason}")
+                    header = str(aios_ctx.get("header") or "").strip()
+                    if header:
+                        prompt_for_agent = f"{header}\n\n{effective_prompt}"
+        except HTTPException:
+            raise
+        except Exception:
+            pass
         try:
             return await adapter.start_prompt(
                 session_id,
-                effective_prompt,
+                prompt_for_agent,
                 cwd=resolved_cwd,
                 profile=profile,
                 model=req.model,
@@ -3968,6 +4029,208 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     @app.post("/v1/mcp/vault", dependencies=[Depends(require_auth)])
     async def vault_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:
         return await asyncio.to_thread(rt.studio_vault.handle_mcp_rpc, payload)
+
+    # --- AI-OS PRO Unified Engine (SSOT `hq-agent --aios rpc` + Upgradeable Policies) ---
+
+    @app.post("/v1/mcp/aios", dependencies=[Depends(require_auth)])
+    async def aios_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.handle_mcp_rpc, payload)
+
+    @app.post("/v1/aios/sync-mcp", dependencies=[Depends(require_auth)])
+    async def aios_sync_mcp_all() -> dict[str, Any]:
+        return await asyncio.to_thread(
+            rt.aios_hub.sync_aios_mcp_to_all_agents,
+            gateway_port=rt.config.port,
+            api_token=rt.config.api_token,
+            hermes_home=rt.config.hermes_home,
+            dsh_home=rt.config.dsh_home,
+        )
+
+    @app.get("/v1/aios/health", dependencies=[Depends(require_auth)])
+    async def aios_health() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "doctor")
+
+    @app.get("/v1/aios/roles", dependencies=[Depends(require_auth)])
+    async def aios_roles(project_id: str = Query(default=""), group_id: str = Query(default="")) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "roles", {"project_id": project_id, "group_id": group_id})
+
+    @app.get("/v1/aios/policies/presets", dependencies=[Depends(require_auth)])
+    async def aios_policy_presets() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "policy_presets")
+
+    @app.get("/v1/aios/policies/effective", dependencies=[Depends(require_auth)])
+    async def aios_policy_effective(project_id: str = Query(default=""), group_id: str = Query(default="")) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.get_effective_policy, project_id=project_id, group_id=group_id)
+
+    @app.get("/v1/aios/policies", dependencies=[Depends(require_auth)])
+    async def aios_policy_list(scope: str = Query(default=""), scope_id: str = Query(default="")) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "policy_list", {"scope": scope, "scope_id": scope_id})
+
+    @app.post("/v1/aios/policies", dependencies=[Depends(require_auth)])
+    async def aios_policy_save(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "policy_save", payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Không thể lưu policy."))
+        return res
+
+    @app.post("/v1/aios/policies/{policy_id}/activate", dependencies=[Depends(require_auth)])
+    async def aios_policy_activate(policy_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = dict(payload or {})
+        body["policy_id"] = policy_id
+        res = await asyncio.to_thread(rt.aios_hub.call, "policy_activate", body)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Không thể kích hoạt policy."))
+        return res
+
+    @app.post("/v1/aios/policies/rollback", dependencies=[Depends(require_auth)])
+    async def aios_policy_rollback(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "policy_rollback", payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Không thể rollback policy."))
+        return res
+
+    @app.get("/v1/aios/policies/export", dependencies=[Depends(require_auth)])
+    async def aios_policy_export(project_id: str = Query(default=""), group_id: str = Query(default="")) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "policy_export", {"project_id": project_id, "group_id": group_id})
+
+    @app.post("/v1/aios/policies/import", dependencies=[Depends(require_auth)])
+    async def aios_policy_import(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "policy_import", payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Không thể nhập policy."))
+        return res
+
+    @app.get("/v1/aios/tasks", dependencies=[Depends(require_auth)])
+    async def aios_list_tasks(project_id: str = Query(default="")) -> dict[str, Any]:
+        params = {"project_id": project_id} if project_id else {}
+        return await asyncio.to_thread(rt.aios_hub.call, "list_tasks", params)
+
+    @app.post("/v1/aios/tasks", dependencies=[Depends(require_auth)])
+    async def aios_create_task(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "create_task", payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Không thể tạo task."))
+        return res
+
+    @app.post("/v1/aios/tasks/recover", dependencies=[Depends(require_auth)])
+    async def aios_recover_tasks() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "recover_tasks")
+
+    @app.get("/v1/aios/tasks/{task_id}", dependencies=[Depends(require_auth)])
+    async def aios_get_task(task_id: str) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "get_task", {"task_id": task_id})
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=str(res.get("error") or "Không tìm thấy task."))
+        return res
+
+    @app.post("/v1/aios/tasks/{task_id}/transition", dependencies=[Depends(require_auth)])
+    async def aios_transition_task(task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        body = {**payload, "task_id": task_id}
+        res = await asyncio.to_thread(rt.aios_hub.call, "transition_task", body)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Chuyển trạng thái bị từ chối."))
+        return res
+
+    @app.get("/v1/aios/tasks/{task_id}/evidence", dependencies=[Depends(require_auth)])
+    async def aios_list_evidence(task_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "list_evidence", {"task_id": task_id})
+
+    @app.post("/v1/aios/tasks/{task_id}/evidence", dependencies=[Depends(require_auth)])
+    async def aios_record_evidence(task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        body = {**payload, "task_id": task_id}
+        res = await asyncio.to_thread(rt.aios_hub.call, "record_evidence", body)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Không thể ghi evidence."))
+        return res
+
+    @app.post("/v1/aios/tasks/{task_id}/qc", dependencies=[Depends(require_auth)])
+    async def aios_evaluate_qc(task_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = {**(payload or {}), "task_id": task_id}
+        return await asyncio.to_thread(rt.aios_hub.call, "qc_evaluate", body)
+
+    @app.get("/v1/aios/tasks/{task_id}/qc", dependencies=[Depends(require_auth)])
+    async def aios_show_qc(task_id: str) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "qc_show", {"task_id": task_id})
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=str(res.get("error") or "Chưa có báo cáo QC."))
+        return res
+
+    @app.get("/v1/aios/tasks/{task_id}/budget", dependencies=[Depends(require_auth)])
+    async def aios_check_budget(task_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "budget_check", {"task_id": task_id})
+
+    @app.post("/v1/aios/scope-check", dependencies=[Depends(require_auth)])
+    async def aios_scope_check(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "scope_check", payload)
+
+    @app.get("/v1/aios/events", dependencies=[Depends(require_auth)])
+    async def aios_list_events(task_id: str = Query(default="")) -> dict[str, Any]:
+        params = {"task_id": task_id} if task_id else {}
+        return await asyncio.to_thread(rt.aios_hub.call, "list_events", params)
+
+    @app.get("/v1/aios/dlq", dependencies=[Depends(require_auth)])
+    async def aios_list_dlq() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "list_dlq")
+
+    @app.get("/v1/aios/usage", dependencies=[Depends(require_auth)])
+    async def aios_usage_report(
+        project_id: str = Query(default=""),
+        days: int = Query(default=7, ge=1, le=365),
+        format: str = Query(default="json"),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            rt.aios_hub.call,
+            "usage_report",
+            {"project_id": project_id, "days": days, "format": format},
+        )
+
+    @app.get("/v1/aios/errors", dependencies=[Depends(require_auth)])
+    async def aios_list_errors() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "list_errors")
+
+    @app.post("/v1/aios/errors", dependencies=[Depends(require_auth)])
+    async def aios_log_error(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "log_error", payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Không thể ghi lỗi."))
+        return res
+
+    @app.get("/v1/aios/proposals", dependencies=[Depends(require_auth)])
+    async def aios_list_proposals() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "list_proposals")
+
+    @app.post("/v1/aios/proposals", dependencies=[Depends(require_auth)])
+    async def aios_propose_skill(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "propose_skill", payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Không thể tạo proposal."))
+        return res
+
+    @app.post("/v1/aios/proposals/{proposal_id}/test", dependencies=[Depends(require_auth)])
+    async def aios_test_proposal(proposal_id: str) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "test_proposal", {"proposal_id": proposal_id})
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Kiểm thử proposal thất bại."))
+        return res
+
+    @app.post("/v1/aios/proposals/{proposal_id}/approve", dependencies=[Depends(require_auth)])
+    async def aios_approve_proposal(proposal_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = {**(payload or {}), "proposal_id": proposal_id}
+        res = await asyncio.to_thread(rt.aios_hub.call, "approve_proposal", body)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Phê duyệt proposal thất bại."))
+        return res
+
+    @app.post("/v1/aios/backups", dependencies=[Depends(require_auth)])
+    async def aios_create_backup() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.aios_hub.call, "backup_create")
+
+    @app.post("/v1/aios/backups/verify", dependencies=[Depends(require_auth)])
+    async def aios_verify_backup(payload: dict[str, Any]) -> dict[str, Any]:
+        res = await asyncio.to_thread(rt.aios_hub.call, "backup_verify", payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Backup không hợp lệ."))
+        return res
 
     # --- Agent Roster (Auto-Discover + Custom Job Agents) & Multi-Agent Groups (#7, #8) ---
 

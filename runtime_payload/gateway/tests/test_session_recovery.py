@@ -134,7 +134,7 @@ async def test_acp_adapter_auto_continues_on_empty_end_turn(tmp_path: Path):
         await task
 
     assert len(prompt_calls) == 2
-    assert "dừng giữa chừng" in prompt_calls[1]
+    assert "bị ngắt trước khi hoàn tất" in prompt_calls[1]
     events = await bus.replay_since("sess-empty-1", after_seq=0)
     done_events = [e for e in events if e.type == "done"]
     assert len(done_events) == 1
@@ -183,7 +183,7 @@ async def test_acp_adapter_emits_empty_turn_error_and_blocks_concurrent_prompt(t
         await task
 
     events = await bus.replay_since("sess-stuck", after_seq=0)
-    assert any(e.type == "error" and "dừng giữa chừng" in e.data.get("message", "") for e in events)
+    assert any(e.type == "error" and "phản hồi rỗng" in e.data.get("message", "") for e in events)
     done_events = [e for e in events if e.type == "done"]
     assert len(done_events) == 1
     assert done_events[0].data["stop_reason"] == "empty_turn"
@@ -325,7 +325,7 @@ async def test_acp_adapter_auto_continues_when_silent_after_tool_call(tmp_path: 
         await task
 
     assert len(prompt_calls) == 2
-    assert "báo cáo kết quả cuối cùng" in prompt_calls[1]
+    assert "chưa xuất kết quả trả lời cuối cùng" in prompt_calls[1]
     events = await bus.replay_since("sess-post-tool", after_seq=0)
     done_events = [e for e in events if e.type == "done"]
     assert len(done_events) == 1

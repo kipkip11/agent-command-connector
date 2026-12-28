@@ -17,14 +17,34 @@ from typing import Any
 
 from .config import GatewayConfig, _parse_env_file
 
-_ACTION_FIRST_MARKER = "<!-- HQ-STUDIO-ACTION-FIRST-PLAYBOOK-v1 -->"
+_ACTION_FIRST_MARKER = "<!-- HQ-STUDIO-ACTION-FIRST-PLAYBOOK-v2 -->"
 _ACTION_FIRST_PLAYBOOK = f"""{_ACTION_FIRST_MARKER}
-## Quy tắc Hành động Chủ động (Action-First & Model-Agnostic)
-- Luôn kiểm tra thực tế bằng công cụ (đọc file, liệt kê thư mục, chạy lệnh terminal, gọi MCP `hq-studio-vault`) TRƯỚC khi trả lời về dự án, cổng localhost, mã nguồn hay trạng thái máy.
+## Quy tắc Hành động Chủ động & Chuẩn Vận hành AI-OS PRO (Model-Agnostic)
+- Luôn kiểm tra thực tế bằng công cụ (đọc file, liệt kê thư mục, chạy lệnh terminal, gọi MCP `hq-studio-vault` / `hq-studio-aios`) TRƯỚC khi trả lời về dự án, cổng localhost, mã nguồn hay trạng thái máy.
 - Tuyệt đối không từ chối thụ động hoặc bảo người dùng tự gõ lệnh khi bản thân có công cụ thực thi được.
 - Sửa mã nguồn tối giản, bảo toàn logic hiện hữu, và luôn chạy build/test/verify thật trước khi kết luận hoàn thành.
 - Tra cứu Kho Skill / Plugin / Repo bằng MCP `hq-studio-vault` (`repo_search`, `vault_list_plugins`, `vault_run_plugin`) khi cần mẫu chuẩn.
+- Tuân thủ **AI-OS PRO** qua MCP `hq-studio-aios`: đọc `aios_get_policy` khi làm việc theo quy trình đa bước/nhóm; ghi nhận bằng chứng kiểm chứng (`aios_record_evidence`), kiểm tra phạm vi Git (`aios_scope_check`), và chấm QC Gate (`aios_qc_evaluate`) trước khi bàn giao; TUYỆT ĐỐI không tự ý chuyển task sang `COMPLETED`.
+- Khi gặp lỗi lặp lại hoặc thấy quy trình có thể cải tiến, ghi vào `aios_log_error` và đề xuất bản nháp (`aios_propose_skill` / `aios_propose_policy`) để người dùng phê duyệt.
 """
+
+
+_ACTION_FIRST_RE = re.compile(
+    r"<!-- HQ-STUDIO-ACTION-FIRST-PLAYBOOK-v\d+ -->.*?(?=\n<!-- |\Z)",
+    re.DOTALL,
+)
+
+
+def _upsert_action_first_playbook(path: Path) -> None:
+    existing = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    if _ACTION_FIRST_MARKER in existing:
+        return
+    if _ACTION_FIRST_RE.search(existing):
+        updated = _ACTION_FIRST_RE.sub(_ACTION_FIRST_PLAYBOOK.rstrip(), existing, count=1)
+        path.write_text(updated.rstrip() + "\n", encoding="utf-8")
+        return
+    sep = "\n\n" if existing.strip() else ""
+    path.write_text(existing.rstrip() + sep + _ACTION_FIRST_PLAYBOOK, encoding="utf-8")
 
 
 def _env_var_slug(raw: str) -> str:
@@ -235,13 +255,10 @@ def _sync_hermes(
         except Exception as exc:
             return {"ok": False, "error": f"yaml update failed: {exc}", "env_keys": len(env_updates)}
 
-    # Inject Action-First playbook into Hermes SOUL.md (non-destructive)
+    # Inject / upgrade Action-First + AI-OS PRO playbook in Hermes SOUL.md (non-destructive)
     soul_path = hermes_home / "SOUL.md"
     try:
-        existing_soul = soul_path.read_text(encoding="utf-8", errors="replace") if soul_path.is_file() else ""
-        if _ACTION_FIRST_MARKER not in existing_soul:
-            sep = "\n\n" if existing_soul.strip() else ""
-            soul_path.write_text(existing_soul.rstrip() + sep + _ACTION_FIRST_PLAYBOOK, encoding="utf-8")
+        _upsert_action_first_playbook(soul_path)
     except OSError:
         pass
 
@@ -361,13 +378,10 @@ def _sync_harness(
     except OSError:
         pass
 
-    # Seed Action-First playbook in ~/.dsh/AGENTS.md (non-destructive)
+    # Seed / upgrade Action-First + AI-OS PRO playbook in ~/.dsh/AGENTS.md (non-destructive)
     dsh_agents_md = dsh_home / "AGENTS.md"
     try:
-        existing_md = dsh_agents_md.read_text(encoding="utf-8", errors="replace") if dsh_agents_md.is_file() else ""
-        if _ACTION_FIRST_MARKER not in existing_md:
-            sep = "\n\n" if existing_md.strip() else ""
-            dsh_agents_md.write_text(existing_md.rstrip() + sep + _ACTION_FIRST_PLAYBOOK, encoding="utf-8")
+        _upsert_action_first_playbook(dsh_agents_md)
     except OSError:
         pass
 
@@ -419,10 +433,22 @@ def load_harness_provider_env(state_dir: Path, hermes_home: Path | None = None) 
 
 
 def sync_all_agents_from_hq(config: GatewayConfig, hq_cfg: dict[str, Any]) -> dict[str, Any]:
-    """Synchronizes all enabled/configured providers & models from HQ Agent config to Hermes + Harness."""
+    """Synchronizes all enabled/configured providers & models from HQ Agent config to Hermes + Harness,
+    and ensures Action-First + AI-OS PRO Playbook v2 is present across all 4 engines."""
     usable, active_prov, active_model_id = _select_syncable_providers(hq_cfg)
     hermes_res = _sync_hermes(config, usable, active_prov, active_model_id)
     harness_res = _sync_harness(config, usable, active_prov, active_model_id)
+    home = Path.home()
+    for pbt in (
+        config.state_dir / "hq_soul.md",
+        home / ".gemini" / "GEMINI.md",
+        home / ".gemini" / "config" / "GEMINI.md",
+    ):
+        try:
+            if pbt.is_file() or pbt.parent.is_dir():
+                _upsert_action_first_playbook(pbt)
+        except OSError:
+            pass
     return {
         "ok": True,
         "usable_providers": len(usable),

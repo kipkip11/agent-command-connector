@@ -162,7 +162,11 @@ def test_pwa_routes_and_bus_events_trigger_push_and_global_ws(tmp_path: Path) ->
 
                 asyncio.run(_emit())
                 ev1 = ws.receive_json()
+                while ev1["type"] == "flow.activity":
+                    ev1 = ws.receive_json()
                 ev2 = ws.receive_json()
+                while ev2["type"] == "flow.activity":
+                    ev2 = ws.receive_json()
                 assert ev1["type"] == "approval.request"
                 assert ev1["data"]["request_id"] == "req-42"
                 assert ev2["type"] == "session.done"

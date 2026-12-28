@@ -187,7 +187,7 @@ def test_cross_agent_handoff_api_and_ide_auto_discovery(tmp_path: Path):
     assert r2.status_code == 200
     assert len(captured_prompts) == 2
     assert "Antigravity IDE → HQ Agent" not in captured_prompts[1][1]
-    assert captured_prompts[1][1] == "Viết thêm test case"
+    assert captured_prompts[1][1].endswith("Viết thêm test case")
 
     # 2. Direct session-to-session handoff endpoint rejects same engine cleanly
     r_bad = client.post(

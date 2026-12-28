@@ -131,7 +131,7 @@ def test_flow_snapshot_api_returns_topology_and_real_counts(tmp_path: Path) -> N
     assert snap_res.status_code == 200
     body = snap_res.json()
     assert body["ok"] is True
-    assert len(body["nodes"]) == 16
+    assert len(body["nodes"]) == 18
     assert len(body["edges"]) > 20
     assert body["stats"]["facts"] == 1
     assert body["stats"]["total_events"] >= 1

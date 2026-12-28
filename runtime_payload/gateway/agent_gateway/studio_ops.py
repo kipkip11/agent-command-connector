@@ -94,6 +94,15 @@ class StudioOpsHub:
                 "enabled": True,
                 "summary": "/v1/mcp/vault · Chạy Plugin & tra cứu GitHub Repo cho cả 4 Agent",
             },
+            {
+                "id": "studio-mcp-aios",
+                "name": "HQ Studio AI-OS PRO MCP (Policy · Tasks · QC Gate)",
+                "kind": "mcp",
+                "engine": "all",
+                "configured": True,
+                "enabled": True,
+                "summary": "/v1/mcp/aios · Điều phối State Machine, Policy nâng cấp, QC Gate & Evidence cho cả 4 Agent",
+            },
         ]
 
         # Surface Hermes .env integrations (read-only masked summary)

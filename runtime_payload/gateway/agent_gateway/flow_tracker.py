@@ -30,12 +30,14 @@ FLOW_NODES: list[dict[str, Any]] = [
     {"id": "gateway", "col": 2, "row": 0, "group": "bridge", "label": "Agent Gateway", "subtitle": "FastAPI :8765 · /ws/events", "nav_target": "settings"},
     {"id": "mcp_memory", "col": 2, "row": 1, "group": "bridge", "label": "Memory MCP", "subtitle": "/v1/mcp/memory", "nav_target": "studio"},
     {"id": "mcp_vault", "col": 2, "row": 2, "group": "bridge", "label": "Vault MCP", "subtitle": "/v1/mcp/vault", "nav_target": "studio"},
+    {"id": "mcp_aios", "col": 2, "row": 3, "group": "bridge", "label": "AI-OS PRO MCP", "subtitle": "/v1/mcp/aios", "nav_target": "aios"},
     # Column 3: Data Stores & Observability
     {"id": "memory_state", "col": 3, "row": 0, "group": "store", "label": "Working State", "subtitle": "Episodes & trạng thái phiên", "nav_target": "threads"},
     {"id": "memory_facts", "col": 3, "row": 1, "group": "store", "label": "Shared Facts", "subtitle": "FTS5 + sqlite-vec", "nav_target": "studio"},
     {"id": "vault_skills", "col": 3, "row": 2, "group": "store", "label": "Skills & Plugins", "subtitle": "Kho biên dịch dùng chung", "nav_target": "studio"},
     {"id": "vault_repos", "col": 3, "row": 3, "group": "store", "label": "Kho Repo", "subtitle": "GitHub FTS5 local index", "nav_target": "studio"},
-    {"id": "telemetry", "col": 3, "row": 4, "group": "store", "label": "Telemetry", "subtitle": "Token & tốc độ tok/s", "nav_target": "threads"},
+    {"id": "aios_store", "col": 3, "row": 4, "group": "store", "label": "AI-OS PRO Store", "subtitle": "Policy · Tasks · QC · EVD", "nav_target": "aios"},
+    {"id": "telemetry", "col": 3, "row": 5, "group": "store", "label": "Telemetry", "subtitle": "Token & tốc độ tok/s", "nav_target": "threads"},
 ]
 
 FLOW_EDGES: list[dict[str, Any]] = [
@@ -61,9 +63,15 @@ FLOW_EDGES: list[dict[str, Any]] = [
     {"id": "harness->mcp_vault", "source": "harness", "target": "mcp_vault", "category": "mcp"},
     {"id": "antigravity->mcp_vault", "source": "antigravity", "target": "mcp_vault", "category": "mcp"},
     {"id": "groups->mcp_vault", "source": "groups", "target": "mcp_vault", "category": "mcp"},
+    {"id": "hq->mcp_aios", "source": "hq", "target": "mcp_aios", "category": "mcp"},
+    {"id": "hermes->mcp_aios", "source": "hermes", "target": "mcp_aios", "category": "mcp"},
+    {"id": "harness->mcp_aios", "source": "harness", "target": "mcp_aios", "category": "mcp"},
+    {"id": "antigravity->mcp_aios", "source": "antigravity", "target": "mcp_aios", "category": "mcp"},
+    {"id": "groups->mcp_aios", "source": "groups", "target": "mcp_aios", "category": "mcp"},
     # Gateway -> MCP / Stores directly (REST & background hooks)
     {"id": "gateway->mcp_memory", "source": "gateway", "target": "mcp_memory", "category": "mcp"},
     {"id": "gateway->mcp_vault", "source": "gateway", "target": "mcp_vault", "category": "mcp"},
+    {"id": "gateway->mcp_aios", "source": "gateway", "target": "mcp_aios", "category": "mcp"},
     {"id": "gateway->memory_state", "source": "gateway", "target": "memory_state", "category": "write"},
     {"id": "gateway->telemetry", "source": "gateway", "target": "telemetry", "category": "write"},
     # Bridges -> Data Stores
@@ -71,6 +79,7 @@ FLOW_EDGES: list[dict[str, Any]] = [
     {"id": "mcp_memory->memory_facts", "source": "mcp_memory", "target": "memory_facts", "category": "write"},
     {"id": "mcp_vault->vault_skills", "source": "mcp_vault", "target": "vault_skills", "category": "sync"},
     {"id": "mcp_vault->vault_repos", "source": "mcp_vault", "target": "vault_repos", "category": "read"},
+    {"id": "mcp_aios->aios_store", "source": "mcp_aios", "target": "aios_store", "category": "write"},
     # Internal compile / cross-link
     {"id": "vault_skills->vault_repos", "source": "vault_skills", "target": "vault_repos", "category": "sync"},
 ]
@@ -231,6 +240,9 @@ class FlowTracker:
         repo_files_count = _safe_sqlite_count(vault_db, "SELECT COUNT(*) FROM repo_files")
         turns_count = _safe_sqlite_count(telemetry_db, "SELECT COUNT(*) FROM turn_metrics")
         hq_schedules_count = _safe_sqlite_count(hq_db, "SELECT COUNT(*) FROM schedules WHERE enabled = 1")
+        aios_tasks_count = _safe_sqlite_count(hq_db, "SELECT COUNT(*) FROM aios_tasks")
+        aios_evd_count = _safe_sqlite_count(hq_db, "SELECT COUNT(*) FROM aios_evidence")
+        aios_pol_count = _safe_sqlite_count(hq_db, "SELECT COUNT(*) FROM aios_policies WHERE status = 'active'")
 
         skills_count = 0
         plugins_count = 0
@@ -275,10 +287,12 @@ class FlowTracker:
             "gateway": "Online :8765",
             "mcp_memory": f"{node_counts.get('mcp_memory', 0)} lượt",
             "mcp_vault": f"{node_counts.get('mcp_vault', 0)} lượt",
+            "mcp_aios": f"{node_counts.get('mcp_aios', 0)} lượt",
             "memory_state": f"{episodes_count} ep · {working_states_count} state",
             "memory_facts": f"{facts_count} fact · {'vec OK' if vec_ready else 'FTS5'}",
             "vault_skills": f"{skills_count} skill · {plugins_count} plugin",
             "vault_repos": f"{repos_count} repo · {repo_files_count} file",
+            "aios_store": f"{aios_tasks_count} task · {aios_evd_count} EVD · {aios_pol_count or 1} policy",
             "telemetry": f"{system_avg_tps:.1f} tok/s · {turns_count} turn" if system_avg_tps > 0 else f"{turns_count} turn đã đo",
         }
 
