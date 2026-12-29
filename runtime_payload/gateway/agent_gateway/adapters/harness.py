@@ -304,11 +304,13 @@ class HarnessAdapter(AcpAdapterBase):
             except Exception:
                 acp_sessions = []
 
+        seen_clean: set[str] = set()
         for s in acp_sessions:
             sid = str(s.get("session_id") or "")
             if not sid:
                 continue
-            rich = cache_map.get(sid) or cache_map.get(sid.removeprefix("session-"))
+            clean_sid = sid.removeprefix("session-")
+            rich = cache_map.get(sid) or cache_map.get(clean_sid)
             if rich:
                 if (not s.get("title") or s["title"] == "DeepSeek Harness Session" or s["title"].startswith(sid)) and rich.get("title"):
                     s["title"] = rich["title"]
@@ -318,12 +320,16 @@ class HarnessAdapter(AcpAdapterBase):
                     s["updated_at"] = rich["updated_at"]
                 if not s.get("last_message_preview") and rich.get("last_message_preview"):
                     s["last_message_preview"] = rich["last_message_preview"]
-            merged[sid] = s
+            if clean_sid not in seen_clean:
+                seen_clean.add(clean_sid)
+                merged[clean_sid] = s
 
         for sid, item in cache_map.items():
-            if sid not in merged:
+            clean_sid = sid.removeprefix("session-")
+            if clean_sid not in seen_clean and sid not in merged:
                 clean_item = {k: v for k, v in item.items() if not k.startswith("_")}
-                merged[sid] = clean_item
+                seen_clean.add(clean_sid)
+                merged[clean_sid] = clean_item
 
         ordered = sorted(merged.values(), key=lambda x: str(x.get("updated_at") or ""), reverse=True)
         return ordered[:60]

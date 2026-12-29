@@ -235,6 +235,12 @@ class RelayHubRegistry:
         if not is_master_spoke and candidate and auth_store is not None:
             enrolled_dev = auth_store.resolve_device_token(candidate)
         if not is_master_spoke and enrolled_dev is None:
+            client_host = websocket.client.host if websocket.client else "unknown"
+            logger.warning(
+                "Rejected relay spoke connection from %s: invalid or expired token (prefix=%s)",
+                client_host,
+                candidate[:8] if candidate else "<empty>",
+            )
             await websocket.close(code=4401)
             return
 

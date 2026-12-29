@@ -389,11 +389,14 @@ def main() -> None:
     if pid_file.is_file():
         try:
             old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            if _is_pid_running(old_pid) and _local_health_ok(port):
+            if old_pid != os.getpid() and _is_pid_running(old_pid) and _local_health_ok(port):
                 _log(log_file, f"Another healthy Watchdog (PID {old_pid}) is already running; exiting duplicate.")
                 return
         except Exception:
             pass
+    if _local_health_ok(port):
+        _log(log_file, f"Another healthy Gateway is already serving port {port}; exiting duplicate Watchdog.")
+        return
     try:
         pid_file.write_text(str(os.getpid()), encoding="utf-8")
     except OSError:
@@ -521,8 +524,17 @@ def main() -> None:
             now_mono = time.monotonic()
             if proc is None or proc.poll() is not None:
                 code = proc.returncode if proc is not None else -1
+                if _local_health_ok(port):
+                    _log(
+                        log_file,
+                        f"uvicorn exited with code {code} while port {port} is already served by another Gateway; exiting duplicate Watchdog.",
+                    )
+                    break
                 _log(log_file, f"uvicorn exited with code {code}; restarting silently in 3s...")
                 time.sleep(3.0)
+                if _local_health_ok(port):
+                    _log(log_file, f"Port {port} became healthy externally; exiting duplicate Watchdog.")
+                    break
                 _start_child()
                 child_started_at = time.monotonic()
                 next_health_check = child_started_at + HEALTH_STARTUP_GRACE_SECONDS

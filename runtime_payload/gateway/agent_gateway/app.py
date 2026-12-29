@@ -896,7 +896,10 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         tok = candidate.strip()
         if not tok:
             return None
-        if secrets.compare_digest(tok, rt.config.api_token):
+        if secrets.compare_digest(tok, rt.config.api_token) or (
+            rt.config.relay_hub_token
+            and secrets.compare_digest(tok, rt.config.relay_hub_token)
+        ):
             return AuthPrincipal(
                 kind="master",
                 user_id="__master__",
@@ -1239,6 +1242,8 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         return {
             "ok": True,
             "device": enrolled,
+            "device_token": str(enrolled.get("device_token") or ""),
+            "machine_id": str(enrolled.get("machine_id") or ""),
             "user": {
                 "user_id": user["user_id"],
                 "username": user["username"],
@@ -2207,6 +2212,16 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         except Exception:
             pass
         try:
+            vault_hint = await asyncio.to_thread(
+                rt.studio_vault.build_capability_prompt_hint,
+                raw_prompt,
+                agent_id=engine,
+            )
+            if vault_hint:
+                prompt_for_agent = f"{vault_hint}\n\n{prompt_for_agent}"
+        except Exception:
+            pass
+        try:
             return await adapter.start_prompt(
                 session_id,
                 prompt_for_agent,
@@ -2624,12 +2639,16 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             removed = rt.auth_store.delete_device(cleaned_id, caller=principal)
         except AuthError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-        if removed:
+        live_conn = rt.relay_hub.get(cleaned_id)
+        disconnected_live = False
+        if live_conn is not None and (removed or principal.is_admin):
             await rt.relay_hub.disconnect_machine(cleaned_id)
+            disconnected_live = True
+        if removed or disconnected_live:
             rt.notify_machines_changed()
         return {
             "ok": True,
-            "removed": removed,
+            "removed": bool(removed or disconnected_live),
             "machines": _list_machines_for_principal(principal),
         }
 
@@ -4025,6 +4044,24 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             hermes_home=rt.config.hermes_home,
             dsh_home=rt.config.dsh_home,
         )
+
+    @app.get("/v1/vault/recommend", dependencies=[Depends(require_auth)])
+    async def vault_recommend_capabilities(
+        q: str = "",
+        agent_id: str | None = None,
+        max_repos: int = 3,
+        max_plugins: int = 3,
+        max_skills: int = 3,
+    ) -> dict[str, Any]:
+        rec = await asyncio.to_thread(
+            rt.studio_vault.recommend_capabilities_for_prompt,
+            q,
+            agent_id=agent_id,
+            max_repos=max(1, min(10, int(max_repos))),
+            max_plugins=max(1, min(10, int(max_plugins))),
+            max_skills=max(1, min(10, int(max_skills))),
+        )
+        return {"ok": True, **rec}
 
     @app.post("/v1/mcp/vault", dependencies=[Depends(require_auth)])
     async def vault_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:

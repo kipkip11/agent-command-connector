@@ -1138,13 +1138,37 @@ class AcpAdapterBase:
                 await self._bus.publish(session_id, self.engine_id, "done", {"stop_reason": "cancelled"})
             except Exception as exc:
                 msg = str(exc)
-                if is_acp_auth_or_connection_error(exc):
+                low = msg.lower()
+                is_true_auth = any(
+                    tok in low
+                    for tok in (
+                        "unauthenticated",
+                        "unauthorized",
+                        "401",
+                        "403",
+                        "auth required",
+                        "not signed in",
+                        "not logged in",
+                        "login required",
+                        "token expired",
+                        "invalid token",
+                        "invalid_grant",
+                    )
+                )
+                proc_dead = not self._client.is_running or "acp server exited" in low or "acp connection closed" in low
+                if proc_dead or is_true_auth:
                     logger.warning("ACP runtime auth/connection error for %s, resetting client: %s", self.engine_id, exc)
                     await self.reconnect()
-                    msg = (
-                        f"Lỗi kết nối/xác thực ACP ({msg}). "
-                        f"Hãy kiểm tra đăng nhập/cấu hình {self.engine_name} hoặc bấm 'Reset ACP'."
-                    )
+                    if is_true_auth:
+                        msg = (
+                            f"Lỗi xác thực {self.engine_name} ({msg}). "
+                            f"Hãy kiểm tra đăng nhập/API key của {self.engine_name}."
+                        )
+                    else:
+                        msg = (
+                            f"Tiến trình {self.engine_name} đã thoát hoặc mất kết nối ({msg}). "
+                            "Hệ thống đã đặt lại kết nối ACP — bạn có thể gửi lại lệnh."
+                        )
                 await self._bus.publish(session_id, self.engine_id, "error", {"message": msg})
                 await self._bus.publish(session_id, self.engine_id, "done", {"stop_reason": "error"})
             finally:

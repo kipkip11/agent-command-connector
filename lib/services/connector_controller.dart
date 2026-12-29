@@ -7,7 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
-const String kConnectorAppVersion = '2.29.0';
+const String kConnectorAppVersion = '2.29.3';
 const String kDefaultHubUrl = 'https://agent.hoangquoc.click';
 
 class SupervisedEngineInfo {
@@ -522,9 +522,17 @@ class ConnectorController extends ChangeNotifier {
         throw Exception('Không gắn được máy vào tài khoản: $detail');
       }
 
-      final deviceToken = (enrollBody['device_token'] ?? '').toString().trim();
+      final deviceMap = enrollBody['device'] is Map
+          ? (enrollBody['device'] as Map).cast<String, dynamic>()
+          : const <String, dynamic>{};
+      final deviceToken =
+          (enrollBody['device_token'] ?? deviceMap['device_token'] ?? '')
+              .toString()
+              .trim();
       final assignedMachineId =
-          (enrollBody['machine_id'] ?? _machineId).toString().trim();
+          (enrollBody['machine_id'] ?? deviceMap['machine_id'] ?? _machineId)
+              .toString()
+              .trim();
       if (deviceToken.isEmpty) {
         throw Exception('Hub không cấp device_token.');
       }
@@ -536,7 +544,8 @@ class ConnectorController extends ChangeNotifier {
         'RELAY_MACHINE_NAME': cleanName,
         if (assignedMachineId.isNotEmpty) 'RELAY_MACHINE_ID': assignedMachineId,
       };
-      if ((existingEnv['GATEWAY_API_TOKEN'] ?? '').trim().isEmpty) {
+      final existingLocalTok = (existingEnv['GATEWAY_API_TOKEN'] ?? '').trim();
+      if (existingLocalTok.isEmpty || existingLocalTok.startsWith('dev_')) {
         updates['GATEWAY_API_TOKEN'] = deviceToken;
       }
       await GatewayEnvStore.writeUpdates(updates);
