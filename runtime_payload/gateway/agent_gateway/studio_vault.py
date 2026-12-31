@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -95,6 +96,42 @@ def _audit_text(text: str) -> tuple[str, list[str]]:
     return ("high" if high else ("warning" if findings else "safe")), findings
 
 
+def _extract_clean_readme_desc(readme_text: str, *, slug: str, cat: str, file_count: int) -> str:
+    """Extract a clean plain-text description from README, stripping HTML/comments/badges/links."""
+    text = re.sub(r"<!--.*?-->", " ", readme_text or "", flags=re.S)
+    slug_norm = re.sub(r"[^a-z0-9]+", "", slug.lower())
+    fallback_title = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Remove markdown badge/image links and bare HTML tags
+        cleaned = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)", " ", line)
+        cleaned = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", cleaned)
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        # Replace markdown links [label](url) with label, drop bare URLs
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
+        cleaned = re.sub(r"https?://\S+", " ", cleaned)
+        cleaned = cleaned.strip().lstrip("#>-*•|` ").strip()
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" |·•—–:-")
+        if len(cleaned) < 12:
+            continue
+        # Skip pure language switcher or nav-bar lines (e.g. "English | 中文 | 日本語")
+        if cleaned.count("|") >= 2 or cleaned.count("·") >= 3:
+            continue
+        if cleaned.lower().startswith(("note:", "important:", "warning:", "tip:")):
+            continue
+        cleaned_norm = re.sub(r"[^a-z0-9]+", "", cleaned.lower())
+        if cleaned_norm == slug_norm:
+            if not fallback_title:
+                fallback_title = cleaned[:220]
+            continue
+        return cleaned[:220]
+    if fallback_title:
+        return fallback_title
+    return f"GitHub Repo ({cat}) — {file_count} files"
+
+
 def _infer_repo_category(name: str, readme: str, files: list[str]) -> str:
     blob = f"{name}\n{readme[:3000]}\n{' '.join(files[:80])}".lower()
     if any(k in blob for k in ("flutter", "pubspec.yaml", "swiftui", "ios", "android", "react-native")):
@@ -160,6 +197,8 @@ class StudioVault:
             d.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._schema_ready = False
+        self._route_cache_ts: float = 0.0
+        self._route_cache_data: tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None = None
 
     def _emit_flow(
         self,
@@ -1365,14 +1404,12 @@ class StudioVault:
                     repomap_lines.append(f"{rel}: {', '.join(syms)}")
 
         cat = explicit_category.strip().lower() if explicit_category.strip() in REPO_CATEGORIES else _infer_repo_category(slug, readme_text, rel_files)
-        first_desc = ""
-        for line in readme_text.splitlines():
-            s = line.strip().lstrip("#").strip()
-            if len(s) >= 12 and not s.startswith("![") and not s.startswith("[!"):
-                first_desc = s[:220]
-                break
-        if not first_desc:
-            first_desc = f"GitHub Repo ({cat}) — {len(rel_files)} files"
+        first_desc = _extract_clean_readme_desc(
+            readme_text,
+            slug=slug,
+            cat=cat,
+            file_count=len(rel_files),
+        )
 
         idx_dir = repo_dir / ".studio_index"
         idx_dir.mkdir(parents=True, exist_ok=True)
@@ -2295,3 +2332,320 @@ class StudioVault:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
 
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+    # ------------------------------------------------------------------
+    # Unified Goal-to-Capability Auto-Router (Repos + Plugins + Skills)
+    # ------------------------------------------------------------------
+
+    _TRIVIAL_PROMPTS = frozenset({
+        "hi", "hello", "hey", "ok", "oke", "okay", "yes", "no", "co", "có", "không", "khong",
+        "thanks", "thank you", "cam on", "cảm ơn", "xong", "xong chưa", "xong chua",
+        "tiếp tục", "tiep tuc", "continue", "done", "good", "tốt", "được", "duoc",
+    })
+
+    _CAPABILITY_INTENT_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], int], ...] = (
+        (
+            ("google maps", "quán ăn", "quán cafe", "cà phê", "địa điểm", "cào maps", "cào bản đồ", "maps scrap", "bản đồ"),
+            ("google-maps-scrapper", "scrapling", "stealth-browser-mcp"),
+            ("scraping-data",),
+            44,
+        ),
+        (
+            ("cào dữ liệu", "cào web", "scrape", "scraping", "crawl", "trích xuất web", "trích xuất dữ liệu", "css selector", "cloudflare", "chống bot", "anti-bot", "stealth browser"),
+            ("scrapling", "scrapling-extract", "stealth-browser-mcp", "browser-use"),
+            ("scraping-data",),
+            40,
+        ),
+        (
+            ("youtube", "phụ đề", "transcript", "reddit", "twitter", "x.com", "xiaohongshu", "tiểu hồng thư", "bilibili", "v2ex", "đọc bài", "đọc link", "podcast", "linkedin", "mạng xã hội"),
+            ("agent-reach",),
+            ("tools-cli",),
+            42,
+        ),
+        (
+            ("chuyển pdf", "đọc pdf", "sang markdown", "word sang markdown", "docx sang markdown", "excel sang markdown", "chuyển sang markdown", "convert pdf", "convert docx", "markitdown", "trích xuất tài liệu"),
+            ("markitdown",),
+            ("scraping-data",),
+            42,
+        ),
+        (
+            ("sơ đồ", "vẽ sơ đồ", "diagram", "flowchart", "kiến trúc hệ thống", "biểu đồ luồng", "sequence diagram", "draw.io", "drawio", "erd", "lưu đồ"),
+            ("drawio-skill",),
+            ("ai-agents",),
+            44,
+        ),
+        (
+            ("bảo mật", "security", "pentest", "lỗ hổng", "kiểm toán bảo mật", "owasp", "xss", "sql injection", "ssrf", "rò rỉ", "cve", "audit bảo mật", "kiểm tra bảo mật"),
+            ("claude-code-security-review", "trailofbits-skills", "security-and-hardening", "security-audit"),
+            ("security-qa",),
+            40,
+        ),
+        (
+            ("github actions", "chạy workflow local", "chạy actions", "ci/cd", "pipeline ci", "tự động deploy", "github workflow"),
+            ("act", "ci-cd-and-automation"),
+            ("devops-infra",),
+            42,
+        ),
+        (
+            ("reverse proxy", "https tự động", "chứng chỉ ssl", "tls", "web server https", "caddy", "trỏ domain"),
+            ("caddy",),
+            ("devops-infra",),
+            42,
+        ),
+        (
+            ("docker", "docker-compose", "docker compose", "container", "môi trường preview", "preview environment", "triển khai docker"),
+            ("awesome-compose", "compose-examples", "preevy", "spin"),
+            ("devops-infra",),
+            36,
+        ),
+        (
+            ("backend", "rest api", "fastapi", "hono", "edge api", "supabase", "sqlmodel", "orm python", "api server", "tạo api", "viết api", "graphql"),
+            ("full-stack-fastapi-template", "hono", "sqlmodel", "supabase-py", "api-and-interface-design"),
+            ("backend-api",),
+            36,
+        ),
+        (
+            ("flutter", "mobile app", "ứng dụng di động", "app di động", "app ios", "swiftui", "liquid glass", "firebase flutter", "monorepo flutter", "melos", "app android"),
+            ("hq-mobile-app-design", "apple-design", "awesome-ios-design-md", "mobile-app-ui-design", "starter_architecture_flutter_firebase", "melos", "stringers", "unslop-anything", "flutterfoodybite"),
+            ("mobile-flutter",),
+            36,
+        ),
+        (
+            ("thiết kế", "giao diện", "design system", "landing page", "dashboard", "ui/ux", "wcag", "tương phản", "icon svg", "toast", "thông báo popup", "radix", "thương hiệu", "logo", "poster", "banner", "mockup", "wireframe"),
+            ("hq-web-design-pro", "hq-graphic-brand-studio", "hq-design-critique-audit", "ui-ux-pro-max", "ui-ux-pro-max-skill", "awesome-design-md", "awesome-design-skills", "lucide", "sonner", "primitives", "apple-design"),
+            ("ui-design",),
+            36,
+        ),
+        (
+            ("điều khiển máy tính", "ứng dụng mac", "cửa sổ mac", "bấm nút", "chụp màn hình", "menubar", "accessibility", "gui desktop", "tự động hóa desktop", "freefall", "nhìn màn hình", "chỉ trên màn hình", "voice screen", "computer use", "skydive"),
+            ("freefall", "agent-desktop", "cua-driver", "flashcua"),
+            ("ai-agents",),
+            40,
+        ),
+        (
+            ("trình duyệt", "mở web", "kiểm thử web", "devtools", "console error", "kiểm tra dom", "tự động trình duyệt", "browser"),
+            ("browseros-neo", "browser-testing-with-devtools", "browser-use"),
+            ("ai-agents",),
+            34,
+        ),
+        (
+            ("phân tích codebase", "đóng gói repo", "đồ thị code", "blast radius", "bán kính ảnh hưởng", "tìm kiếm file nhanh", "nén token", "kiến trúc dự án", "repomix", "graphify"),
+            ("graphify", "repomix", "ripgrep", "fd", "rtk", "qmd"),
+            ("tools-cli",),
+            36,
+        ),
+        (
+            ("vector search", "tìm kiếm ngữ nghĩa", "sqlite vector", "embedding", "bộ nhớ dài hạn", "knowledge base", "rag"),
+            ("sqlite-vec", "basic-memory"),
+            ("ai-agents",),
+            40,
+        ),
+        (
+            ("mcp server", "tạo mcp", "model context protocol", "tích hợp mcp"),
+            ("modelcontextprotocol-servers",),
+            ("ai-agents",),
+            40,
+        ),
+        (
+            ("dịch ngược", "reverse engineer", "decompile", "giải mã apk", "phân tích binary", "firmware", "frida", "unpack"),
+            ("reverse-engineer-anything",),
+            ("security-qa",),
+            44,
+        ),
+        (
+            ("review code", "đánh giá code", "tái cấu trúc", "refactor", "đơn giản hóa", "sửa lỗi", "debug", "viết test", "tdd", "tối ưu hiệu năng", "lập kế hoạch", "viết spec", "viết tài liệu"),
+            ("code-review-and-quality", "code-simplification", "debugging-and-error-recovery", "test-driven-development", "performance-optimization", "planning-and-task-breakdown", "spec-driven-development", "documentation-and-adrs"),
+            (),
+            30,
+        ),
+    )
+
+    def _get_cached_catalog(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        now = time.monotonic()
+        if self._route_cache_data is not None and (now - self._route_cache_ts) < 10.0:
+            return self._route_cache_data
+        repos = self.list_repos()
+        plugins = self.list_plugins()
+        skills = self.list_skills()
+        self._route_cache_data = (repos, plugins, skills)
+        self._route_cache_ts = now
+        return self._route_cache_data
+
+    def recommend_capabilities_for_prompt(
+        self,
+        prompt: str,
+        *,
+        agent_id: str | None = None,
+        max_repos: int = 3,
+        max_plugins: int = 3,
+        max_skills: int = 3,
+    ) -> dict[str, Any]:
+        """Zero-LLM-call (<5ms) bilingual goal-to-capability router across Repos, Plugins, and Skills."""
+        raw = (prompt or "").strip()
+        if "[Yêu cầu hiện tại của người dùng:]" in raw:
+            raw = raw.split("[Yêu cầu hiện tại của người dùng:]", 1)[1].strip()
+        low = re.sub(r"\s+", " ", raw.lower()).strip()
+        if len(low) < 8 or low in self._TRIVIAL_PROMPTS:
+            return {"matched": False, "repos": [], "plugins": [], "skills": []}
+
+        aid = (agent_id or "").strip().lower()
+        repos, plugins, skills = self._get_cached_catalog()
+
+        if aid:
+            repos = [r for r in repos if aid in (r.get("assigned_agents") or ALL_CORE_AGENTS)]
+            plugins = [p for p in plugins if aid in (p.get("assigned_agents") or ALL_CORE_AGENTS)]
+            skills = [s for s in skills if aid in (s.get("assigned_agents") or ALL_CORE_AGENTS)]
+
+        triggered_rules = [
+            (pref_slugs, pref_cats, boost)
+            for kws, pref_slugs, pref_cats, boost in self._CAPABILITY_INTENT_RULES
+            if any(kw in low for kw in kws)
+        ]
+
+        stop_words = {
+            "cho", "tôi", "toi", "bạn", "ban", "một", "mot", "các", "cac", "của", "cua",
+            "với", "voi", "này", "nay", "được", "duoc", "làm", "lam", "giúp", "giup",
+            "hãy", "hay", "dùng", "dung", "để", "the", "and", "for", "with", "from", "that", "this",
+            "use", "using", "need", "want", "please", "help", "make", "create", "build",
+        }
+        tokens = [
+            w for w in re.split(r"[^0-9a-zA-ZÀ-ỹ_-]+", low)
+            if len(w) >= 3 and w not in stop_words
+        ]
+
+        def _score_item(item_id: str, desc: str, category: str = "") -> int:
+            id_low = item_id.lower()
+            base_slug = id_low
+            if base_slug.startswith("skill-"):
+                base_slug = base_slug[6:]
+            elif base_slug.startswith("repo-"):
+                base_slug = base_slug[5:]
+            desc_low = (desc or "").lower()
+            cat_low = (category or "").lower()
+            score = 0
+
+            spaced = base_slug.replace("-", " ").replace("_", " ")
+            if len(base_slug) >= 4 and (base_slug in low or (spaced != base_slug and spaced in low)):
+                score += 65
+            elif 2 <= len(base_slug) <= 3:
+                if any(w == base_slug for w in re.split(r"[^0-9a-zA-Z_-]+", low)):
+                    score += 65
+
+            for pref_slugs, pref_cats, boost in triggered_rules:
+                if any(
+                    ps == base_slug
+                    or ps == id_low
+                    or (len(ps) >= 5 and ps in base_slug)
+                    for ps in pref_slugs
+                ):
+                    score += boost
+                elif cat_low and cat_low in pref_cats:
+                    score += max(10, boost // 3)
+
+            for tok in tokens:
+                if tok in base_slug:
+                    score += 12
+                elif tok in desc_low:
+                    score += 5
+
+            return score
+
+        scored_repos: list[tuple[int, dict[str, Any]]] = []
+        for r in repos:
+            sc = _score_item(str(r.get("slug") or ""), str(r.get("description") or ""), str(r.get("category") or ""))
+            if sc >= 24:
+                scored_repos.append((sc, r))
+        scored_repos.sort(key=lambda x: (-x[0], str(x[1].get("slug") or "")))
+        top_repos = [
+            {
+                "slug": r["slug"],
+                "category": r.get("category", ""),
+                "description": str(r.get("description") or "")[:120],
+                "local_path": r.get("local_path", ""),
+                "score": sc,
+            }
+            for sc, r in scored_repos[:max_repos]
+        ]
+
+        scored_plugins: list[tuple[int, dict[str, Any]]] = []
+        for p in plugins:
+            pid = str(p.get("id") or "")
+            if pid in ("echo-demo", "skill-hq-studio-vault-bridge", "skill-hq-studio-aios-bridge"):
+                continue
+            sc = _score_item(pid, str(p.get("description") or ""))
+            if sc >= 24:
+                scored_plugins.append((sc, p))
+        scored_plugins.sort(key=lambda x: (-x[0], str(x[1].get("id") or "")))
+        top_plugins = [
+            {
+                "id": p["id"],
+                "description": str(p.get("description") or "")[:120],
+                "score": sc,
+            }
+            for sc, p in scored_plugins[:max_plugins]
+        ]
+
+        top_repo_slugs = {r["slug"] for r in top_repos}
+        scored_skills: list[tuple[int, dict[str, Any]]] = []
+        for s in skills:
+            sslug = str(s.get("slug") or "")
+            if sslug in ("hq-studio-vault-bridge", "hq-studio-aios-bridge"):
+                continue
+            if sslug.startswith("repo-"):
+                continue
+            sc = _score_item(sslug, str(s.get("description") or ""))
+            if sc >= 26:
+                scored_skills.append((sc, s))
+        scored_skills.sort(key=lambda x: (-x[0], str(x[1].get("slug") or "")))
+        top_skills = [
+            {
+                "slug": s["slug"],
+                "description": str(s.get("description") or "")[:120],
+                "path": s.get("path", ""),
+                "score": sc,
+            }
+            for sc, s in scored_skills[:max_skills]
+        ]
+
+        matched = bool(top_repos or top_plugins or top_skills)
+        return {
+            "matched": matched,
+            "repos": top_repos,
+            "plugins": top_plugins,
+            "skills": top_skills,
+        }
+
+    def build_capability_prompt_hint(
+        self,
+        prompt: str,
+        *,
+        agent_id: str | None = None,
+    ) -> str:
+        """Build a compact (~120-180 token) auto-routed Vault directive block when the user's goal
+        matches existing Repos, Plugins, or Skills — returns empty string for casual/unmatched chat."""
+        rec = self.recommend_capabilities_for_prompt(prompt, agent_id=agent_id)
+        if not rec.get("matched"):
+            return ""
+        aid = (agent_id or "").strip().lower()
+        is_harness = aid == "harness"
+        bridge_py = self.skills_dir / "hq-studio-vault-bridge" / "scripts" / "vault_call.py"
+        lines = ["[Kho Công Cụ HQ Studio — Tự động khớp mục tiêu yêu cầu (KHÔNG cần hỏi lại người dùng):]"]
+        if rec["repos"]:
+            for r in rec["repos"]:
+                if is_harness:
+                    call_hint = f"CLI: `python3 {bridge_py} repo_search '{{\"repo\":\"{r['slug']}\",\"query\":\"...\"}}'` hoặc đọc `{r['local_path']}`"
+                else:
+                    call_hint = f"MCP `repo_search(repo='{r['slug']}', query='...')` / `repo_read_file` hoặc `{r['local_path']}`"
+                lines.append(f"- Repo `{r['slug']}` [{r['category']}]: {r['description']} → {call_hint}")
+        if rec["plugins"]:
+            for p in rec["plugins"]:
+                if is_harness:
+                    call_hint = f"CLI: `python3 {bridge_py} vault_run_plugin '{{\"plugin_id\":\"{p['id']}\",\"arguments\":{{}}}}'`"
+                else:
+                    call_hint = f"MCP `vault_run_plugin(plugin_id='{p['id']}', arguments={{}})`"
+                lines.append(f"- Plugin `{p['id']}`: {p['description']} → {call_hint}")
+        if rec["skills"]:
+            for s in rec["skills"]:
+                lines.append(f"- Skill `{s['slug']}`: {s['description']} → đọc `{s['path']}`")
+        lines.append("- Hãy chủ động kiểm tra và áp dụng công cụ Kho phù hợp nhất ở trên để giải quyết đúng mục tiêu.")
+        return "\n".join(lines)

@@ -17,15 +17,18 @@ from typing import Any
 
 from .config import GatewayConfig, _parse_env_file
 
-_ACTION_FIRST_MARKER = "<!-- HQ-STUDIO-ACTION-FIRST-PLAYBOOK-v2 -->"
+_ACTION_FIRST_MARKER = "<!-- HQ-STUDIO-ACTION-FIRST-PLAYBOOK-v4 -->"
 _ACTION_FIRST_PLAYBOOK = f"""{_ACTION_FIRST_MARKER}
-## Quy tắc Hành động Chủ động & Chuẩn Vận hành AI-OS PRO (Model-Agnostic)
-- Luôn kiểm tra thực tế bằng công cụ (đọc file, liệt kê thư mục, chạy lệnh terminal, gọi MCP `hq-studio-vault` / `hq-studio-aios`) TRƯỚC khi trả lời về dự án, cổng localhost, mã nguồn hay trạng thái máy.
-- Tuyệt đối không từ chối thụ động hoặc bảo người dùng tự gõ lệnh khi bản thân có công cụ thực thi được.
-- Sửa mã nguồn tối giản, bảo toàn logic hiện hữu, và luôn chạy build/test/verify thật trước khi kết luận hoàn thành.
-- Tra cứu Kho Skill / Plugin / Repo bằng MCP `hq-studio-vault` (`repo_search`, `vault_list_plugins`, `vault_run_plugin`) khi cần mẫu chuẩn.
-- Tuân thủ **AI-OS PRO** qua MCP `hq-studio-aios`: đọc `aios_get_policy` khi làm việc theo quy trình đa bước/nhóm; ghi nhận bằng chứng kiểm chứng (`aios_record_evidence`), kiểm tra phạm vi Git (`aios_scope_check`), và chấm QC Gate (`aios_qc_evaluate`) trước khi bàn giao; TUYỆT ĐỐI không tự ý chuyển task sang `COMPLETED`.
-- Khi gặp lỗi lặp lại hoặc thấy quy trình có thể cải tiến, ghi vào `aios_log_error` và đề xuất bản nháp (`aios_propose_skill` / `aios_propose_policy`) để người dùng phê duyệt.
+## Quy tắc Fast-Path & Chuẩn Vận hành HQ Studio (Model-Agnostic)
+- **LUẬT CỨNG FAST-PATH (ƯU TIÊN SỐ 1 — 0 TOOL CALL):**
+  - Nếu tin nhắn mới nhất của **người dùng** chỉ là lời chào, xã giao hoặc xác nhận ngắn (`hi`, `hello`, `chào`, `alo`, `ok`, `cảm ơn`, `thanks`, `bye`, `test`...) → **trả lời ngay 1 câu ngắn tự nhiên và DỪNG LẠI**, **TUYỆT ĐỐI KHÔNG gọi bất kỳ tool/shell/MCP nào**.
+  - Bỏ qua mọi thẻ hệ thống tự chèn đi kèm (`<system-reminder>`, `runtime-context`, `time-context`, thông báo đổi approval policy) hoặc lịch sử cũ nếu người dùng chỉ đang chào hỏi.
+  - Với câu hỏi kiến thức/khái niệm/dịch thuật đơn lẻ không hỏi về mã nguồn hay trạng thái máy → trả lời trực tiếp, không gọi tool.
+- **KHI LÀM TÁC VỤ KỸ THUẬT THẬT (sửa/viết code, debug, build/test, kiểm tra máy/dự án):**
+  - Chủ động kiểm tra thực tế bằng công cụ trước khi kết luận; không bảo người dùng tự chạy lệnh khi bản thân thực thi được.
+  - Sửa mã nguồn tối giản, bảo toàn logic hiện hữu, và chạy build/test thật để xác minh.
+- **CHUẨN AI-OS PRO (chỉ kích hoạt khi có yêu cầu):**
+  - CHỈ chạy quy trình/MCP AI-OS PRO khi prompt có thẻ `[AI-OS PRO | task=...]` hoặc người dùng yêu cầu tường minh chế độ AI-OS PRO. Tuyệt đối không tự chuyển task sang `COMPLETED`.
 """
 
 

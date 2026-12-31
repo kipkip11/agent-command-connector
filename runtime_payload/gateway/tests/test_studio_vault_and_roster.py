@@ -141,6 +141,7 @@ def test_studio_vault_skills_compile_plugin_and_github_repo(tmp_path: Path):
     rt.fleet_store.close()
 
 
+
 def test_agent_roster_groups_connections_and_routines(tmp_path: Path):
     app, rt, root = _make_app(tmp_path)
     client = TestClient(app)
@@ -205,6 +206,7 @@ def test_agent_roster_groups_connections_and_routines(tmp_path: Path):
     rt.store.close()
     rt.auth_store.close()
     rt.fleet_store.close()
+
 
 
 def test_repo_autoscan_discover_security_gate_and_limits(tmp_path: Path):
@@ -329,6 +331,7 @@ def test_repo_autoscan_discover_security_gate_and_limits(tmp_path: Path):
     rt.fleet_store.close()
 
 
+
 def test_auto_compile_skill_to_plugin_and_4agent_mcp_sync(tmp_path: Path):
     import json
 
@@ -416,3 +419,58 @@ def test_auto_compile_skill_to_plugin_and_4agent_mcp_sync(tmp_path: Path):
     rt.store.close()
     rt.auth_store.close()
     rt.fleet_store.close()
+
+def test_extract_clean_readme_desc_strips_html_badges_and_comments():
+    from agent_gateway.studio_vault import _extract_clean_readme_desc
+
+    noisy_readme = """
+    <!-- mcp-name: io.github.D4Vinci/Scrapling -->
+    <p align="center">
+      <img src="logo.png" width="120" />
+    </p>
+    [![Build](https://img.shields.io/badge/build-passing-green)](https://example.com)
+    [English](README.md) | [中文](README_ZH.md) | [日本語](README_JA.md)
+    # Scrapling
+    > Adaptive Web Scraping framework that handles everything from a single request to a full-scale crawl.
+    """
+    desc = _extract_clean_readme_desc(noisy_readme, slug="scrapling", cat="scraping-data", file_count=120)
+    assert "<" not in desc and "<!--" not in desc
+    assert "Adaptive Web Scraping framework" in desc
+
+
+def test_goal_to_capability_auto_router_without_naming_tools(tmp_path):
+    from agent_gateway.studio_vault import StudioVault
+
+    sv = StudioVault(tmp_path)
+    # Seed a few repos, plugins, skills to test pure goal-based routing
+    for slug, cat, desc in (
+        ("google-maps-scrapper", "scraping-data", "Playwright script to scrape Google Maps places"),
+        ("drawio-skill", "ai-agents", "From text to professional architecture diagrams"),
+        ("act", "devops-infra", "Run GitHub Actions locally"),
+        ("caddy", "devops-infra", "Automatic HTTPS reverse proxy web server"),
+    ):
+        rdir = sv.repos_dir / slug
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "README.md").write_text(f"# {slug}\n\n{desc}\n", encoding="utf-8")
+        sv._index_repo(slug=slug, url=f"https://github.com/demo/{slug}", repo_dir=rdir, explicit_category=cat)
+        sv.set_repo_agents(slug, ["hq", "hermes", "harness", "antigravity"])
+
+    # 1. Trivial greeting -> zero tokens injected
+    assert sv.build_capability_prompt_hint("hi", agent_id="hq") == ""
+    assert sv.build_capability_prompt_hint("xong chưa", agent_id="hq") == ""
+
+    # 2. Pure goal prompts WITHOUT mentioning tool slugs
+    r_maps = sv.recommend_capabilities_for_prompt("cào danh sách quán cafe trên google maps ở Đà Nẵng", agent_id="hq")
+    assert r_maps["matched"] is True
+    assert any(r["slug"] == "google-maps-scrapper" for r in r_maps["repos"])
+
+    r_diag = sv.recommend_capabilities_for_prompt("vẽ sơ đồ kiến trúc hệ thống cho tôi", agent_id="antigravity")
+    assert any(r["slug"] == "drawio-skill" for r in r_diag["repos"])
+
+    r_ci = sv.recommend_capabilities_for_prompt("chạy thử github actions trên máy local", agent_id="hermes")
+    assert any(r["slug"] == "act" for r in r_ci["repos"])
+
+    # 3. Harness gets CLI bridge fallback hint automatically
+    hint_harness = sv.build_capability_prompt_hint("dựng reverse proxy https tự động cho domain", agent_id="harness")
+    assert "caddy" in hint_harness and "vault_call.py" in hint_harness
+

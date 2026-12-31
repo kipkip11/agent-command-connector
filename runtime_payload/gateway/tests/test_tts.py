@@ -120,3 +120,13 @@ def test_tts_http_endpoints_require_auth_and_return_audio(tmp_path: Path):
         assert plain_ok.status_code == 200
         assert plain_ok.headers["content-type"].startswith("audio/mpeg")
         assert plain_ok.content == "MP3:Trúc Ly:Thử giọng Trúc Ly".encode("utf-8")
+        assert "engine" in voices_resp.json()
+
+
+def test_tts_rust_slug_resolution_and_engine_info(tmp_path: Path):
+    svc = GatewayTtsService(rust_bin_path=tmp_path / "nonexistent_vieneu")
+    info = svc.engine_info()
+    assert info["rust_installed"] is False
+    assert svc._voice_name_to_rust_id("Trúc Ly") == "truc_ly"
+    assert svc._voice_name_to_rust_id("Hải Đăng") == "hai_dang"
+    assert svc.resolve_voice_id("vieneu:mai_anh") == "vieneu:mai_anh"

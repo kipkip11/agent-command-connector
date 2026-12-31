@@ -154,5 +154,5 @@ def test_sync_all_agents_supports_openai_anthropic_gemini_and_ollama(tmp_path: P
     assert "qwen2.5-coder:14b" in patch_text
 
     # Action-First + AI-OS PRO playbooks seeded non-destructively in both Hermes SOUL.md & Harness AGENTS.md
-    assert "HQ-STUDIO-ACTION-FIRST-PLAYBOOK-v2" in (hermes_home / "SOUL.md").read_text(encoding="utf-8")
-    assert "HQ-STUDIO-ACTION-FIRST-PLAYBOOK-v2" in (dsh_home / "AGENTS.md").read_text(encoding="utf-8")
+    assert "HQ-STUDIO-ACTION-FIRST-PLAYBOOK-v4" in (hermes_home / "SOUL.md").read_text(encoding="utf-8")
+    assert "HQ-STUDIO-ACTION-FIRST-PLAYBOOK-v4" in (dsh_home / "AGENTS.md").read_text(encoding="utf-8")

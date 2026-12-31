@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -103,6 +105,19 @@ class StudioOpsHub:
                 "enabled": True,
                 "summary": "/v1/mcp/aios · Điều phối State Machine, Policy nâng cấp, QC Gate & Evidence cho cả 4 Agent",
             },
+            {
+                "id": "studio-mcp-freefall",
+                "name": "Freefall Voice & Screen Agent MCP",
+                "kind": "mcp",
+                "engine": "all",
+                "configured": self.resolve_freefall_mcp_command() is not None,
+                "enabled": self.resolve_freefall_mcp_command() is not None,
+                "summary": (
+                    "freefall mcp (stdio, 0 MB idle · macOS / Windows / Ubuntu) · Quan sát màn hình, chỉ dẫn & điều khiển desktop an toàn"
+                    if self.resolve_freefall_mcp_command() is not None
+                    else "Chưa cài đặt Freefall (chạy scripts/setup_freefall.py để cài cho macOS / Windows / Ubuntu)"
+                ),
+            },
         ]
 
         # Surface Hermes .env integrations (read-only masked summary)
@@ -141,6 +156,213 @@ class StudioOpsHub:
             except Exception:
                 pass
         return items
+
+    def resolve_freefall_mcp_command(
+        self,
+        *,
+        freefall_bin: Path | None = None,
+        is_windows: bool | None = None,
+    ) -> tuple[str, list[str]] | None:
+        """Resolve cross-OS (macOS / Windows / Ubuntu) stdio command & args for `freefall mcp`.
+
+        On Windows, prefers launching `venv/Scripts/python.exe freefall_launcher.py mcp` directly
+        instead of `.cmd` wrappers so stdio MCP clients never spawn a visible console window or
+        suffer cmd.exe argument-quoting issues.
+        """
+        win = (os.name == "nt") if is_windows is None else bool(is_windows)
+        if freefall_bin is not None:
+            p = Path(freefall_bin)
+            if p.is_file():
+                if p.suffix.lower() == ".py":
+                    vpy = self._state_dir / "tools" / "freefall" / ".venv" / ("Scripts/python.exe" if win else "bin/python")
+                    py_cmd = str(vpy) if vpy.is_file() else (shutil.which("python") or shutil.which("python3") or "python")
+                    return py_cmd, [str(p), "mcp"]
+                return str(p), ["mcp"]
+            return None
+
+        home = Path.home()
+        if win:
+            vpy = self._state_dir / "tools" / "freefall" / ".venv" / "Scripts" / "python.exe"
+            launcher_py = self._state_dir / "bin" / "freefall_launcher.py"
+            if vpy.is_file() and launcher_py.is_file():
+                return str(vpy), [str(launcher_py), "mcp"]
+            venv_exe = self._state_dir / "tools" / "freefall" / ".venv" / "Scripts" / "freefall.exe"
+            if venv_exe.is_file():
+                return str(venv_exe), ["mcp"]
+            cmd_wrapper = self._state_dir / "bin" / "freefall.cmd"
+            if cmd_wrapper.is_file():
+                return str(cmd_wrapper), ["mcp"]
+            found = shutil.which("freefall")
+            return (found, ["mcp"]) if found else None
+
+        for cand in (
+            home / ".local" / "bin" / "freefall",
+            self._state_dir / "tools" / "freefall" / ".venv" / "bin" / "freefall",
+        ):
+            if cand.is_file():
+                return str(cand), ["mcp"]
+        found = shutil.which("freefall")
+        return (found, ["mcp"]) if found else None
+
+    def sync_freefall_mcp_to_all_agents(
+        self,
+        *,
+        freefall_bin: Path | None = None,
+        hermes_home: Path | None = None,
+        dsh_home: Path | None = None,
+        gemini_config_dir: Path | None = None,
+        is_windows: bool | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently wire `freefall` stdio MCP (`freefall mcp`) into HQ Agent,
+        Hermes, Antigravity IDE (+ isolated profiles), and DeepSeek Harness while
+        preserving all existing MCP servers (cross-OS: macOS, Windows, Ubuntu/Linux)."""
+        home = Path.home()
+        resolved = self.resolve_freefall_mcp_command(
+            freefall_bin=freefall_bin,
+            is_windows=is_windows,
+        )
+        if resolved is None:
+            return {"ok": False, "error": "Freefall binary/launcher not found on this machine."}
+        ff_cmd, ff_args = resolved
+
+        results: dict[str, Any] = {}
+
+        # 1. HQ Agent (~/.agent-command/hq_agent.json)
+        try:
+            hq_cfg = self._load_hq_config()
+            servers = hq_cfg.get("mcp_servers")
+            if not isinstance(servers, list):
+                servers = []
+            entry = {
+                "id": "freefall",
+                "name": "Freefall (Voice & Screen Computer-Use Agent)",
+                "transport": "stdio",
+                "command": ff_cmd,
+                "args": list(ff_args),
+                "env": {"FREEFALL_PORT": "8769"},
+                "url": "",
+                "headers": {},
+                "oauth_token_url": "",
+                "oauth_client_id": "",
+                "oauth_client_secret": "",
+                "enabled": True,
+            }
+            updated = False
+            for idx, srv in enumerate(servers):
+                if isinstance(srv, dict) and str(srv.get("id") or "") == "freefall":
+                    servers[idx] = entry
+                    updated = True
+                    break
+            if not updated:
+                servers.append(entry)
+            hq_cfg["mcp_servers"] = servers
+            self._save_hq_config(hq_cfg)
+            results["hq"] = {"ok": True, "path": str(self._hq_cfg_path)}
+        except Exception as exc:
+            results["hq"] = {"ok": False, "error": str(exc)}
+
+        # 2. Hermes Agent (~/.hermes/config.yaml)
+        h_home = Path(hermes_home) if hermes_home else self._hermes_home
+        h_cfg_path = h_home / "config.yaml"
+        try:
+            if h_home.is_dir() or h_cfg_path.is_file():
+                import yaml  # type: ignore[import-untyped]
+
+                data = yaml.safe_load(h_cfg_path.read_text(encoding="utf-8")) if h_cfg_path.is_file() else {}
+                if not isinstance(data, dict):
+                    data = {}
+                mcp_map = data.get("mcp_servers")
+                if not isinstance(mcp_map, dict):
+                    mcp_map = {}
+                mcp_map["freefall"] = {
+                    "enabled": True,
+                    "command": ff_cmd,
+                    "args": list(ff_args),
+                    "env": {"FREEFALL_PORT": "8769"},
+                }
+                data["mcp_servers"] = mcp_map
+                h_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                h_cfg_path.write_text(
+                    yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+                    encoding="utf-8",
+                )
+                results["hermes"] = {"ok": True, "path": str(h_cfg_path)}
+            else:
+                results["hermes"] = {"ok": False, "skipped": "Hermes home not found"}
+        except Exception as exc:
+            results["hermes"] = {"ok": False, "error": str(exc)}
+
+        # 3. Antigravity IDE (~/.gemini/config/mcp_config.json + isolated profiles)
+        gem_root = Path(gemini_config_dir) if gemini_config_dir else (home / ".gemini" / "config")
+        agy_targets: list[Path] = [gem_root / "mcp_config.json"]
+        for prof_folder in ("antigravity-profiles", "antigravity_profiles"):
+            proot = self._state_dir / prof_folder
+            if proot.is_dir():
+                for child in sorted(proot.iterdir()):
+                    if child.is_dir() and (child / "home").is_dir():
+                        agy_targets.append(child / "home" / ".gemini" / "config" / "mcp_config.json")
+
+        agy_updated: list[str] = []
+        agy_errors: list[str] = []
+        for target in agy_targets:
+            try:
+                if target.is_file():
+                    raw_txt = target.read_text(encoding="utf-8-sig").strip()
+                    if raw_txt and not raw_txt.startswith("{") and "{" in raw_txt:
+                        raw_txt = raw_txt[raw_txt.index("{") :]
+                    doc = json.loads(raw_txt) if raw_txt else {}
+                    if not isinstance(doc, dict):
+                        doc = {}
+                else:
+                    doc = {"mcpServers": {}}
+                srvs = doc.get("mcpServers")
+                if not isinstance(srvs, dict):
+                    srvs = {}
+                srvs["freefall"] = {
+                    "command": ff_cmd,
+                    "args": list(ff_args),
+                    "env": {"FREEFALL_PORT": "8769"},
+                }
+                doc["mcpServers"] = srvs
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                agy_updated.append(str(target))
+            except Exception as exc:
+                agy_errors.append(f"{target}: {exc}")
+        results["antigravity"] = {
+            "ok": bool(agy_updated) and not agy_errors,
+            "updated": agy_updated,
+            "errors": agy_errors,
+        }
+
+        # 4. DeepSeek Harness (~/.dsh/profiles/acp/hq_freefall_mcp.json)
+        d_home = Path(dsh_home) if dsh_home else (home / ".dsh")
+        try:
+            d_acp = d_home / "profiles" / "acp"
+            d_acp.mkdir(parents=True, exist_ok=True)
+            d_mcp_file = d_acp / "hq_freefall_mcp.json"
+            d_mcp_file.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "freefall": {
+                                "command": ff_cmd,
+                                "args": list(ff_args),
+                                "env": {"FREEFALL_PORT": "8769"},
+                            }
+                        }
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            results["harness"] = {"ok": True, "path": str(d_mcp_file)}
+        except Exception as exc:
+            results["harness"] = {"ok": False, "error": str(exc)}
+
+        return {"ok": True, "command": ff_cmd, "args": ff_args, "results": results}
 
     def save_connection(self, payload: dict[str, Any]) -> dict[str, Any]:
         cid = str(payload.get("id") or "").strip()

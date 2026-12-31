@@ -450,8 +450,283 @@ class AiosHub:
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
+    # Zero-Token Smart Intent Gate (bypass / light / full)
+    # ------------------------------------------------------------------
+
+    _FORCE_ON_PREFIX_RE = re.compile(r"^\s*/(?:aios(?:-pro)?|task)\b\s*", re.IGNORECASE)
+    _FORCE_OFF_PREFIX_RE = re.compile(r"^\s*/(?:fast|no-?aios|chat)\b\s*", re.IGNORECASE)
+    _FORCE_ON_TAG_RE = re.compile(r"(?:^|\s)#aios(?:-pro)?\b", re.IGNORECASE)
+    _FORCE_OFF_TAG_RE = re.compile(r"(?:^|\s)#(?:fast|no-?aios)\b", re.IGNORECASE)
+
+    _TRIVIAL_GREETINGS_AND_CLOSINGS: frozenset[str] = frozenset({
+        "hi", "hii", "hiii", "hiiii", "hello", "helo", "hey", "heyy", "yo", "hola",
+        "alo", "alô", "chào", "chao", "xin chào", "xin chao",
+        "chào bạn", "chao ban", "chào em", "chao em", "chào anh", "chao anh",
+        "chào mọi người", "chao moi nguoi", "chào cả nhà", "chao ca nha",
+        "chào buổi sáng", "chao buoi sang", "chào buổi tối", "chao buoi toi",
+        "good morning", "good afternoon", "good evening", "good night", "gm", "gn",
+        "có ai không", "co ai khong", "có đó không", "co do khong",
+        "bạn khỏe không", "ban khoe khong", "khỏe không", "khoe khong",
+        "how are you", "whats up", "what's up", "sup",
+        "ping", "test", "testing", "thử", "thu", "123", "abc",
+        "thanks", "thank you", "thank u", "thx", "ty", "tks",
+        "cảm ơn", "cam on", "cảm ơn bạn", "cam on ban", "cảm ơn nhiều", "cam on nhieu",
+        "cảm ơn nhé", "cam on nhe", "cám ơn", "cam on nha",
+        "bye", "goodbye", "tạm biệt", "tam biet", "see ya", "see you",
+        "haha", "hihi", "hehe", "huhu", "lol", "lmao", "wow", "nice", "cool", "great", "good",
+        "tốt", "tot", "tuyệt", "tuyet", "tuyệt vời", "tuyet voi",
+    })
+
+    _SHORT_ACKS_AND_CONTINUATIONS: frozenset[str] = frozenset({
+        "ok", "oke", "okay", "okie", "oki", "kk", "k",
+        "yes", "yeah", "yep", "yup", "no", "nope",
+        "có", "co", "không", "khong", "được", "duoc", "dc",
+        "rồi", "roi", "xong", "done", "ừ", "u", "uh", "uhm", "vâng", "vang", "dạ", "da",
+        "tiếp tục", "tiep tuc", "continue", "tiếp đi", "tiep di",
+        "làm đi", "lam di", "đồng ý", "dong y", "duyệt", "duyet", "go", "proceed",
+        "triển khai", "trien khai", "triển khai đi", "trien khai di",
+    })
+
+    _STRONG_ACTION_PHRASES: tuple[str, ...] = (
+        # Vietnamese engineering / implementation / ops / planning phrases
+        "sửa lỗi", "sua loi", "sửa code", "sua code", "sửa file", "sua file",
+        "sửa bug", "sua bug", "fix lỗi", "fix loi", "fix bug",
+        "viết code", "viet code", "viết test", "viet test", "viết spec", "viet spec",
+        "viết script", "viet script", "viết api", "viet api", "viết hàm", "viet ham",
+        "tạo tính năng", "tao tinh nang", "thêm tính năng", "them tinh nang",
+        "tạo file", "tao file", "tạo api", "tao api", "tạo component", "tao component",
+        "tạo màn hình", "tao man hinh", "tạo trang", "tao trang", "tạo app", "tao app",
+        "tạo script", "tao script", "tạo plugin", "tao plugin", "tạo skill", "tao skill",
+        "tạo mcp", "tao mcp", "xóa file", "xoa file", "chỉnh sửa", "chinh sua",
+        "cập nhật code", "cap nhat code", "cập nhật file", "cap nhat file",
+        "triển khai", "trien khai", "tái cấu trúc", "tai cau truc",
+        "xây dựng", "xay dung", "phát triển", "phat trien",
+        "tối ưu", "toi uu", "nâng cấp", "nang cap", "cài đặt", "cai dat", "cấu hình", "cau hinh",
+        "biên dịch", "bien dich", "đóng gói", "dong goi",
+        "chạy test", "chay test", "chạy lệnh", "chay lenh", "chạy build", "chay build",
+        "kiểm thử", "kiem thu", "kiểm tra mã", "kiem tra ma", "kiểm tra code", "kiem tra code",
+        "kiểm tra lỗi", "kiem tra loi", "kiểm tra log", "kiem tra log",
+        "kiểm tra git", "kiem tra git", "kiểm tra cổng", "kiem tra cong",
+        "kiểm tra server", "kiem tra server", "kiểm tra gateway", "kiem tra gateway",
+        "lập kế hoạch", "lap ke hoach", "kế hoạch triển khai", "ke hoach trien khai",
+        "phương án", "phuong an", "thiết kế kiến trúc", "thiet ke kien truc",
+        "thiết kế giao diện", "thiet ke giao dien", "thiết kế ui", "thiet ke ui",
+        "đánh giá code", "danh gia code", "review code", "phân tích mã", "phan tich ma",
+        "phân tích codebase", "phan tich codebase", "phân tích lỗi", "phan tich loi",
+        "tích hợp", "tich hop", "kết nối api", "ket noi api", "di chuyển db", "bảo mật",
+        "khởi động lại", "khoi dong lai", "dịch ngược", "dich nguoc",
+        # English engineering phrases
+        "pull request", "git commit", "git push", "git merge", "unit test",
+        "integration test", "e2e test", "code review", "security audit",
+        "bug fix", "root cause", "stack trace", "exit code", "ci/cd",
+        "database schema", "api endpoint", "mcp server",
+    )
+
+    _ACTION_VERB_RE = re.compile(
+        r"\b(?:"
+        r"fix|debug|refactor|implement|scaffold|deploy|migrate|audit|patch|compile|"
+        r"benchmark|optimize|upgrade|install|integrate|rebuild|restart|decompile|"
+        r"pytest|unittest|eslint|tsc|mypy|flake8|ruff"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    _TECH_ARTIFACT_RE = re.compile(
+        r"(?:"
+        r"```"
+        r"|(?:[\w./-]+\.(?:py|ts|tsx|js|jsx|swift|rs|go|dart|java|kt|cpp|c|h|hpp|cs|rb|php|json|ya?ml|toml|sql|sh|zsh|bash|css|scss|html|xml|env|lock|plist|gradle|md))\b"
+        r"|\b(?:Dockerfile|Makefile|CMakeLists\.txt|package\.json|pyproject\.toml|Cargo\.toml|pubspec\.yaml)\b"
+        r"|\b(?:Traceback|Exception|SyntaxError|TypeError|ValueError|KeyError|AttributeError|HTTPException|Segmentation fault)\b"
+        r"|\b(?:npm|pnpm|yarn|bun|pip|uv|cargo|flutter|xcodebuild|swift|docker|kubectl|git|curl|sqlite3)\s+[a-z0-9_-]+"
+        r"|https?://(?:127\.0\.0\.1|localhost|\d+\.\d+\.\d+\.\d+)"
+        r"|(?:^|\s)/(?:Users|home|var|etc|opt|tmp|v1)/[\w./-]+"
+        r")",
+        re.IGNORECASE,
+    )
+
+    _TRIVIAL_GREETING_RE = re.compile(
+        r"^(?:"
+        r"(?:hi+|hello+|helo+|hey+|yo+|alo+|alô+)(?:\s+(?:there|all|everyone|bạn|ban|anh|em|bot|agent|ai))?"
+        r"|(?:xin\s+)?ch[àa]o(?:\s+(?:bạn|ban|anh|em|cậu|cau|mọi\s+người|moi\s+nguoi|cả\s+nhà|ca\s+nha|buổi\s+\S+|buoi\s+\S+|bot|agent))*"
+        r"|c[ảáa]m\s+[ơo]n(?:\s+(?:bạn|ban|anh|em|rất|rat|nhiều|nhieu|nhé|nhe|nha|ạ|a))*"
+        r"|thanks?(?:\s+you)?(?:\s+(?:so\s+much|a\s+lot|very\s+much|mate|bro))?"
+        r"|(?:tạm\s+biệt|tam\s+biet|bye+|goodbye)(?:\s+(?:bạn|ban|nhé|nhe|nha))?"
+        r")$",
+        re.IGNORECASE,
+    )
+
+    _BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+\S", re.MULTILINE)
+
+    @classmethod
+    def classify_aios_intent(
+        cls,
+        prompt: str,
+        *,
+        has_attachments: bool = False,
+        has_active_task: bool = False,
+    ) -> dict[str, Any]:
+        """Zero-LLM-call (<2ms) classifier deciding whether a prompt needs AI-OS PRO.
+
+        Returns:
+            {
+                "tier": "bypass" | "light" | "full",
+                "reason": str,
+                "clean_prompt": str,   # original prompt with /aios or /fast override stripped
+                "forced": bool,
+            }
+        """
+        raw = (prompt or "").strip()
+
+        # 1. Explicit user override prefixes / hashtags (highest priority)
+        if cls._FORCE_OFF_PREFIX_RE.search(raw) or cls._FORCE_OFF_TAG_RE.search(raw):
+            cleaned = cls._FORCE_OFF_PREFIX_RE.sub("", raw, count=1)
+            cleaned = cls._FORCE_OFF_TAG_RE.sub("", cleaned).strip()
+            return {
+                "tier": "bypass",
+                "reason": "explicit_fast_override",
+                "clean_prompt": cleaned or raw,
+                "forced": True,
+            }
+        if cls._FORCE_ON_PREFIX_RE.search(raw) or cls._FORCE_ON_TAG_RE.search(raw):
+            cleaned = cls._FORCE_ON_PREFIX_RE.sub("", raw, count=1)
+            cleaned = cls._FORCE_ON_TAG_RE.sub("", cleaned).strip()
+            return {
+                "tier": "full",
+                "reason": "explicit_aios_override",
+                "clean_prompt": cleaned or raw,
+                "forced": True,
+            }
+
+        # Extract inner user request if wrapped by a memory/router marker
+        inspect_text = raw
+        if "[Yêu cầu hiện tại của người dùng:]" in inspect_text:
+            inspect_text = inspect_text.split("[Yêu cầu hiện tại của người dùng:]", 1)[1].strip()
+
+        # 2. Attachments always warrant task tracking / full workflow
+        if has_attachments:
+            return {
+                "tier": "full",
+                "reason": "has_attachments",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+
+        if not inspect_text:
+            return {
+                "tier": "bypass",
+                "reason": "empty_prompt",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+
+        low = re.sub(r"\s+", " ", inspect_text.lower()).strip()
+        bare = re.sub(r"^[\s!?,.:;~…\"'()\[\]—–-]+|[\s!?,.:;~…\"'()\[\]—–-]+$", "", low)
+        bare = re.sub(r"\s+", " ", bare).strip()
+
+        # 3. Pure greetings / social pleasantries / closings -> always bypass
+        if bare in cls._TRIVIAL_GREETINGS_AND_CLOSINGS or (len(bare) <= 40 and cls._TRIVIAL_GREETING_RE.match(bare)):
+            return {
+                "tier": "bypass",
+                "reason": "trivial_greeting_or_closing",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+
+        # 4. Short acknowledgements / continuations
+        if bare in cls._SHORT_ACKS_AND_CONTINUATIONS:
+            if has_active_task:
+                return {
+                    "tier": "full",
+                    "reason": "active_task_continuation",
+                    "clean_prompt": raw,
+                    "forced": False,
+                }
+            return {
+                "tier": "bypass",
+                "reason": "trivial_ack_without_task",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+
+        # Very short non-technical message (<= 10 chars and no technical signals)
+        if len(bare) <= 10 and not cls._TECH_ARTIFACT_RE.search(inspect_text) and not cls._ACTION_VERB_RE.search(inspect_text):
+            if has_active_task and any(k in bare for k in ("tiếp", "tiep", "làm", "lam", "chạy", "chay", "sửa", "sua", "fix")):
+                return {
+                    "tier": "full",
+                    "reason": "active_task_short_command",
+                    "clean_prompt": raw,
+                    "forced": False,
+                }
+            return {
+                "tier": "bypass",
+                "reason": "very_short_casual",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+
+        # 5. Strong engineering / implementation / multi-step signals -> full AI-OS PRO
+        if cls._TECH_ARTIFACT_RE.search(inspect_text):
+            return {
+                "tier": "full",
+                "reason": "technical_artifact_detected",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+        if any(phrase in low for phrase in cls._STRONG_ACTION_PHRASES):
+            return {
+                "tier": "full",
+                "reason": "engineering_action_phrase",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+        if cls._ACTION_VERB_RE.search(inspect_text):
+            return {
+                "tier": "full",
+                "reason": "engineering_action_verb",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+
+        # Multi-item structured prompt (at least 2 bullet/numbered steps) -> full
+        if len(cls._BULLET_LINE_RE.findall(inspect_text)) >= 2:
+            return {
+                "tier": "full",
+                "reason": "multi_step_structured_prompt",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+
+        # Substantial multi-line spec / requirement block -> full
+        non_empty_lines = [ln for ln in inspect_text.splitlines() if ln.strip()]
+        if len(inspect_text) >= 260 and len(non_empty_lines) >= 3:
+            return {
+                "tier": "full",
+                "reason": "substantial_multiline_request",
+                "clean_prompt": raw,
+                "forced": False,
+            }
+
+        # 6. Otherwise lightweight Q&A / conceptual chat -> skip heavy task creation
+        return {
+            "tier": "light",
+            "reason": "lightweight_qa",
+            "clean_prompt": raw,
+            "forced": False,
+        }
+
+    # ------------------------------------------------------------------
     # Auto Session Lifecycle (all 1-1 chat sessions across all 4 engines)
     # ------------------------------------------------------------------
+
+    def has_session_task(self, engine: str, session_id: str) -> bool:
+        eng = (engine or "hq").strip().lower()
+        sid = (session_id or "").strip()
+        if not sid:
+            return False
+        sess_key = f"{eng}:{sid}"
+        with self._lock:
+            cached = self._session_tasks.get(sess_key)
+            return bool(cached and str(cached.get("task_id") or "").strip())
 
     def is_auto_sessions_enabled(self) -> bool:
         env_val = os.environ.get("AIOS_AUTO_SESSIONS", "").strip().lower()

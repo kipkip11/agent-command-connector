@@ -63,8 +63,11 @@ from .telemetry import TelemetryTracker
 from .browser_bridge import CdpBrowserBridge
 from .studio_vault import StudioVault, REPO_CATEGORIES
 from .aios_hub import AiosHub
+from .corel_engine import CorelDrawEngine
+from .vector_engine import VectorExtractionEngine
 from .agent_roster import AgentRosterManager
 from .studio_ops import StudioOpsHub
+from .freefall_bridge import FreefallBridge, FreefallBridgeError, FreefallBusyError
 from .stream_bus import SessionStreamBus
 from .relay import RelayHubRegistry, RelaySpokeClient
 from .agent_supervisor import HeadlessAgentSupervisor
@@ -111,6 +114,10 @@ class GatewayRuntime:
             self.config.state_dir,
             hermes_home=self.config.hermes_home,
         )
+        self.freefall = FreefallBridge(
+            self.studio_ops.resolve_freefall_mcp_command,
+            state_dir=self.config.state_dir,
+        )
         self.antigravity = AntigravityAdapter(self.config, self.bus, memory_hub=self.memory_hub)
         self.hermes = HermesAdapter(self.config, self.bus, memory_hub=self.memory_hub)
         self.harness = HarnessAdapter(self.config, self.bus, memory_hub=self.memory_hub)
@@ -126,6 +133,18 @@ class GatewayRuntime:
             on_change=self.notify_machines_changed,
             state_dir=self.config.state_dir,
         )
+        self.corel = CorelDrawEngine(
+            state_dir=self.config.state_dir,
+            gateway_port=self.config.port,
+            api_token=self.config.api_token,
+            relay_machines_provider=self.relay_hub.list_machines,
+            freefall_bridge=self.freefall,
+        )
+        self.vector = VectorExtractionEngine(
+            state_dir=self.config.state_dir,
+            corel_engine=self.corel,
+        )
+        self.corel.set_vector_engine(self.vector)
         self.relay_spoke: RelaySpokeClient | None = None
         self._global_subs: set[asyncio.Queue[dict[str, Any]]] = set()
         self._watch_task: asyncio.Task[None] | None = None
@@ -486,6 +505,13 @@ class GatewayRuntime:
                         hermes_home=self.config.hermes_home,
                         dsh_home=self.config.dsh_home,
                     )
+                    await asyncio.to_thread(
+                        self.corel.sync_corel_mcp_to_all_agents,
+                        gateway_port=self.config.port,
+                        api_token=self.config.api_token,
+                        hermes_home=self.config.hermes_home,
+                        dsh_home=self.config.dsh_home,
+                    )
                     if self.studio_vault.is_auto_compile_enabled():
                         await asyncio.to_thread(self.studio_vault.sync_auto_compile_skills)
                 except Exception:
@@ -658,6 +684,8 @@ class GatewayRuntime:
             self.hq.shutdown(),
             self.remote_worker.shutdown(),
             self.group_orchestrator.shutdown(),
+            self.freefall.shutdown(),
+            self.tts_service.shutdown(),
             return_exceptions=True,
         )
         self.store.close()
@@ -2189,15 +2217,28 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                 "attachments": [a.model_dump() for a in req.attachments],
             },
         )
+        aios_intent = rt.aios_hub.classify_aios_intent(
+            raw_prompt,
+            has_attachments=bool(req.attachments),
+            has_active_task=rt.aios_hub.has_session_task(engine, session_id),
+        )
+        aios_tier = str(aios_intent.get("tier") or "light")
+        cleaned_raw_prompt = str(aios_intent.get("clean_prompt") or raw_prompt)
+        if aios_intent.get("forced") and cleaned_raw_prompt != raw_prompt:
+            if req.attachments and effective_prompt.startswith(raw_prompt):
+                effective_prompt = cleaned_raw_prompt + effective_prompt[len(raw_prompt):]
+            else:
+                effective_prompt = cleaned_raw_prompt
+
         prompt_for_agent = effective_prompt
         try:
-            if rt.aios_hub.is_auto_sessions_enabled():
+            if rt.aios_hub.is_auto_sessions_enabled() and aios_tier == "full":
                 aios_ctx = await asyncio.to_thread(
                     rt.aios_hub.ensure_session_task,
                     engine=engine,
                     session_id=session_id,
                     cwd=resolved_cwd or "",
-                    title=raw_prompt[:110],
+                    title=cleaned_raw_prompt[:110],
                 )
                 if aios_ctx.get("ok"):
                     if aios_ctx.get("budget_blocked"):
@@ -2211,16 +2252,17 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             raise
         except Exception:
             pass
-        try:
-            vault_hint = await asyncio.to_thread(
-                rt.studio_vault.build_capability_prompt_hint,
-                raw_prompt,
-                agent_id=engine,
-            )
-            if vault_hint:
-                prompt_for_agent = f"{vault_hint}\n\n{prompt_for_agent}"
-        except Exception:
-            pass
+        if not (aios_intent.get("forced") and aios_tier == "bypass"):
+            try:
+                vault_hint = await asyncio.to_thread(
+                    rt.studio_vault.build_capability_prompt_hint,
+                    cleaned_raw_prompt,
+                    agent_id=engine,
+                )
+                if vault_hint:
+                    prompt_for_agent = f"{vault_hint}\n\n{prompt_for_agent}"
+            except Exception:
+                pass
         try:
             return await adapter.start_prompt(
                 session_id,
@@ -3000,6 +3042,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         return {
             "default_voice": rt.tts_service.default_voice,
             "voices": rt.tts_service.list_voices(),
+            "engine": rt.tts_service.engine_info(),
         }
 
     @app.post("/v1/tts", dependencies=[Depends(require_auth)])
@@ -4073,6 +4116,10 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     async def aios_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:
         return await asyncio.to_thread(rt.aios_hub.handle_mcp_rpc, payload)
 
+    @app.post("/v1/mcp/corel", dependencies=[Depends(require_auth)])
+    async def corel_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:
+        return await rt.corel.handle_mcp_rpc_async(payload)
+
     @app.post("/v1/aios/sync-mcp", dependencies=[Depends(require_auth)])
     async def aios_sync_mcp_all() -> dict[str, Any]:
         return await asyncio.to_thread(
@@ -4458,6 +4505,219 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         if not deleted:
             raise HTTPException(status_code=404, detail="Không tìm thấy Routine.")
         return {"ok": True, "deleted": routine_id}
+
+    # --- Freefall Voice & Screen Controller (On-Demand 0 MB Idle) ---
+
+    @app.get("/v1/studio/freefall/status", dependencies=[Depends(require_auth)])
+    async def studio_freefall_status(refresh: bool = Query(default=True)) -> dict[str, Any]:
+        return await rt.freefall.get_status(refresh_tasks=refresh)
+
+    @app.post("/v1/studio/freefall/observe", dependencies=[Depends(require_auth)])
+    async def studio_freefall_observe() -> dict[str, Any]:
+        try:
+            return await rt.freefall.observe()
+        except FreefallBridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/v1/studio/freefall/mode", dependencies=[Depends(require_auth)])
+    async def studio_freefall_mode(payload: dict[str, Any]) -> dict[str, Any]:
+        mode = str(payload.get("mode") or "").strip()
+        try:
+            return await rt.freefall.set_mode(mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FreefallBridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/v1/studio/freefall/run", dependencies=[Depends(require_auth)])
+    async def studio_freefall_run(payload: dict[str, Any]) -> dict[str, Any]:
+        raw_lines = payload.get("lines")
+        lines = [str(x) for x in raw_lines] if isinstance(raw_lines, list) else None
+        try:
+            return await rt.freefall.run_task(
+                text=str(payload.get("text") or ""),
+                lines=lines,
+                mode=payload.get("mode"),
+                provider=payload.get("provider"),
+                decider=payload.get("decider"),
+                replace_active=bool(payload.get("replace_active", False)),
+                from_voice=bool(payload.get("from_voice", False)),
+                engine=payload.get("engine"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FreefallBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FreefallBridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/v1/studio/freefall/stop", dependencies=[Depends(require_auth)])
+    async def studio_freefall_stop(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        force = bool((payload or {}).get("force", False))
+        return await rt.freefall.stop(force=force)
+
+    @app.post("/v1/studio/freefall/doctor", dependencies=[Depends(require_auth)])
+    async def studio_freefall_doctor() -> dict[str, Any]:
+        return await rt.freefall.run_doctor()
+
+    @app.get("/v1/studio/freefall/config", dependencies=[Depends(require_auth)])
+    async def studio_freefall_get_config() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.freefall.get_config)
+
+    @app.put("/v1/studio/freefall/config", dependencies=[Depends(require_auth)])
+    async def studio_freefall_save_config(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.freefall.save_config, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/studio/freefall/models", dependencies=[Depends(require_auth)])
+    async def studio_freefall_models(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        return await asyncio.to_thread(
+            rt.freefall.list_provider_models,
+            base_url=str(body.get("base_url") or ""),
+            hq_provider_id=str(body.get("hq_provider_id") or ""),
+            api_key=str(body.get("api_key") or ""),
+        )
+
+    @app.post("/v1/studio/freefall/test-provider", dependencies=[Depends(require_auth)])
+    async def studio_freefall_test_provider(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return await rt.freefall.test_provider(payload or {})
+
+    @app.get("/v1/studio/freefall/memory", dependencies=[Depends(require_auth)])
+    async def studio_freefall_get_memory() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.freefall.get_memory)
+
+    @app.post("/v1/studio/freefall/memory/app-note", dependencies=[Depends(require_auth)])
+    async def studio_freefall_add_app_note(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                rt.freefall.add_app_note,
+                str(payload.get("app") or ""),
+                str(payload.get("note") or ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/studio/freefall/memory/app-note", dependencies=[Depends(require_auth)])
+    async def studio_freefall_delete_app_note(
+        app_name: str = Query(..., alias="app"),
+        index: int = Query(default=0),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.freefall.delete_app_note, app_name, index)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/studio/freefall/memory/episode/{episode_id}", dependencies=[Depends(require_auth)])
+    async def studio_freefall_delete_episode(episode_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.freefall.delete_episode, episode_id)
+
+    @app.post("/v1/studio/freefall/memory/clear", dependencies=[Depends(require_auth)])
+    async def studio_freefall_clear_memory(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        return await asyncio.to_thread(
+            rt.freefall.clear_memory,
+            include_app_notes=bool(body.get("include_app_notes", False)),
+        )
+
+    @app.post("/v1/studio/omni/run", dependencies=[Depends(require_auth)])
+    async def studio_omni_run(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await rt.freefall.run_task(
+                text=str(payload.get("text") or ""),
+                mode=payload.get("mode"),
+                provider=payload.get("provider"),
+                decider=payload.get("decider"),
+                replace_active=bool(payload.get("replace_active", False)),
+                from_voice=bool(payload.get("from_voice", False)),
+                engine=str(payload.get("engine") or "omni"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FreefallBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FreefallBridgeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/v1/studio/omni/download", dependencies=[Depends(require_auth)])
+    async def studio_omni_download(file: str = Query(...)) -> FileResponse:
+        try:
+            target = rt.freefall.omni.resolve_safe_report_path(file)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(path=str(target), filename=target.name)
+
+    # --- CorelDRAW Dual-Engine Studio (COM Vector + SVG Import + Freefall Visual Control) ---
+
+    @app.get("/v1/studio/corel/status", dependencies=[Depends(require_auth)])
+    async def studio_corel_status(machine: str = Query(default="")) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.corel.status, machine=machine or None)
+
+    @app.post("/v1/studio/corel/fonts", dependencies=[Depends(require_auth)])
+    async def studio_corel_fonts(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        return await asyncio.to_thread(
+            rt.corel.list_fonts,
+            query=str(body.get("query") or ""),
+            machine=body.get("machine"),
+        )
+
+    @app.post("/v1/studio/corel/inspect", dependencies=[Depends(require_auth)])
+    async def studio_corel_inspect(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        return await asyncio.to_thread(
+            rt.corel.inspect_doc,
+            machine=body.get("machine"),
+            max_shapes=int(body.get("max_shapes") or 40),
+        )
+
+    @app.post("/v1/studio/corel/create-design", dependencies=[Depends(require_auth)])
+    async def studio_corel_create_design(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.corel.create_design, payload)
+
+    @app.post("/v1/studio/corel/import-html", dependencies=[Depends(require_auth)])
+    async def studio_corel_import_html(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.corel.import_html_design, payload)
+
+    @app.post("/v1/studio/corel/import-svg", dependencies=[Depends(require_auth)])
+    async def studio_corel_import_svg(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.corel.import_svg, payload)
+
+    @app.post("/v1/studio/corel/export", dependencies=[Depends(require_auth)])
+    async def studio_corel_export(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.corel.export_active, payload or {})
+
+    @app.post("/v1/studio/corel/freefall-control", dependencies=[Depends(require_auth)])
+    async def studio_corel_freefall_control(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return await rt.corel.freefall_control(payload or {})
+
+    @app.post("/v1/studio/corel/sync-mcp", dependencies=[Depends(require_auth)])
+    async def studio_corel_sync_mcp() -> dict[str, Any]:
+        return await asyncio.to_thread(
+            rt.corel.sync_corel_mcp_to_all_agents,
+            gateway_port=rt.config.port,
+            api_token=rt.config.api_token,
+            hermes_home=rt.config.hermes_home,
+            dsh_home=rt.config.dsh_home,
+        )
+
+    # --- Smart Object-to-Vector Extraction Studio (Shared across HQ Agent & All Agents) ---
+
+    @app.get("/v1/studio/vector/status", dependencies=[Depends(require_auth)])
+    async def studio_vector_status() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.vector.status)
+
+    @app.post("/v1/studio/vector/detect", dependencies=[Depends(require_auth)])
+    async def studio_vector_detect(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.vector.detect_objects, payload)
+
+    @app.post("/v1/studio/vector/extract", dependencies=[Depends(require_auth)])
+    async def studio_vector_extract(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.vector.extract_object_vector, payload)
 
     # --- Live Project Flow Diagram Snapshot ---
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import json
 import logging
 import sqlite3
@@ -103,6 +104,8 @@ class HermesAdapter:
         self._bus = bus
         self._memory_hub = memory_hub
         self._http = http_client or httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None))
+        self.sse_idle_timeout_s: float = 150.0
+        self.sse_heartbeat_interval_s: float = 20.0
         self._owns_client = http_client is None
         self._session_runs: dict[str, str] = {}
         self._session_profiles: dict[str, str | None] = {}
@@ -897,18 +900,21 @@ class HermesAdapter:
             except Exception:
                 pass
         if not consumed_handoff and session_id in self._fresh_http_sessions:
-            self._fresh_http_sessions.discard(session_id)
-            if self._memory_hub is not None and cwd:
-                try:
-                    ws_seed = await asyncio.to_thread(
-                        self._memory_hub.build_workspace_recall_seed,
-                        cwd,
-                        exclude_session_id=session_id,
-                    )
-                    if ws_seed:
-                        effective_prompt = f"{ws_seed}\n\n[Yêu cầu hiện tại của người dùng:]\n{prompt}"
-                except Exception:
-                    pass
+            from ..aios_hub import AiosHub
+
+            if AiosHub.classify_aios_intent(prompt).get("tier") != "bypass":
+                self._fresh_http_sessions.discard(session_id)
+                if self._memory_hub is not None and cwd:
+                    try:
+                        ws_seed = await asyncio.to_thread(
+                            self._memory_hub.build_workspace_recall_seed,
+                            cwd,
+                            exclude_session_id=session_id,
+                        )
+                        if ws_seed:
+                            effective_prompt = f"{ws_seed}\n\n[Yêu cầu hiện tại của người dùng:]\n{prompt}"
+                    except Exception:
+                        pass
 
         async def _post_run(sid_for_run: str, text_for_run: str) -> httpx.Response:
             body: dict[str, Any] = {"input": text_for_run, "session_id": sid_for_run}
@@ -977,8 +983,37 @@ class HermesAdapter:
 
     async def _consume_run_sse(self, session_id: str, run_id: str, prefix: str, profile: str | None = None) -> None:
         url = f"{self._config.hermes_base_url}{prefix}/v1/runs/{run_id}/events"
+        terminal_emitted = False
+        last_event_at = time.monotonic()
+
+        async def _hb_loop() -> None:
+            interval = max(0.2, float(self.sse_heartbeat_interval_s))
+            while True:
+                await asyncio.sleep(interval)
+                idle_s = time.monotonic() - last_event_at
+                if idle_s >= interval:
+                    await self._bus.publish(
+                        session_id,
+                        "hermes",
+                        "status",
+                        {
+                            "status": "running",
+                            "run_id": run_id,
+                            "heartbeat": True,
+                            "idle_seconds": int(idle_s),
+                            "message": f"Đang chờ Hermes phản hồi ({int(idle_s)}s)…",
+                        },
+                    )
+
+        hb_task = asyncio.create_task(_hb_loop())
+        stream_timeout = httpx.Timeout(
+            connect=15.0,
+            read=float(self.sse_idle_timeout_s),
+            write=30.0,
+            pool=15.0,
+        )
         try:
-            async with self._http.stream("GET", url, headers=self._headers(profile), timeout=None) as resp:
+            async with self._http.stream("GET", url, headers=self._headers(profile), timeout=stream_timeout) as resp:
                 if resp.status_code != 200:
                     text = await resp.aread()
                     await self._bus.publish(
@@ -988,10 +1023,12 @@ class HermesAdapter:
                         {"message": f"Hermes SSE error {resp.status_code}: {text.decode('utf-8', 'replace')}"},
                     )
                     await self._bus.publish(session_id, "hermes", "done", {"stop_reason": "error"})
+                    terminal_emitted = True
                     return
 
                 current_event_name = ""
                 async for line in resp.aiter_lines():
+                    last_event_at = time.monotonic()
                     stripped = line.strip()
                     if not stripped:
                         current_event_name = ""
@@ -1008,7 +1045,17 @@ class HermesAdapter:
                         payload = json.loads(raw_payload)
                     except json.JSONDecodeError:
                         continue
-                    await self._dispatch_hermes_event(session_id, run_id, prefix, current_event_name, payload)
+                    if await self._dispatch_hermes_event(session_id, run_id, prefix, current_event_name, payload):
+                        terminal_emitted = True
+
+            if not terminal_emitted:
+                # Stream ended without an explicit terminal event — reconcile final status from Hermes API.
+                await self._reconcile_hermes_run_completion(session_id, run_id, prefix, profile, timed_out=False)
+                terminal_emitted = True
+        except httpx.ReadTimeout:
+            logger.warning("Hermes SSE stream timed out after %.1fs idle for run %s", self.sse_idle_timeout_s, run_id)
+            await self._reconcile_hermes_run_completion(session_id, run_id, prefix, profile, timed_out=True)
+            terminal_emitted = True
         except asyncio.CancelledError:
             if self._shutting_down:
                 return
@@ -1019,14 +1066,77 @@ class HermesAdapter:
                 {"delta": "\n\n⏹ Phiên làm việc đã được dừng theo yêu cầu."},
             )
             await self._bus.publish(session_id, "hermes", "done", {"stop_reason": "cancelled"})
+            terminal_emitted = True
         except Exception as exc:
             logger.exception("Hermes SSE stream failed for run %s", run_id)
             await self._bus.publish(session_id, "hermes", "error", {"message": str(exc)})
             await self._bus.publish(session_id, "hermes", "done", {"stop_reason": "error"})
+            terminal_emitted = True
         finally:
+            hb_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await hb_task
             if self._session_runs.get(session_id) == run_id:
                 self._session_runs.pop(session_id, None)
             self._stream_tasks.pop(run_id, None)
+
+    async def _reconcile_hermes_run_completion(
+        self,
+        session_id: str,
+        run_id: str,
+        prefix: str,
+        profile: str | None,
+        *,
+        timed_out: bool,
+    ) -> None:
+        """Query Hermes run status when SSE ends early or times out so UI never spins forever."""
+        run_url = f"{self._config.hermes_base_url}{prefix}/v1/runs/{run_id}"
+        try:
+            resp = await self._http.get(run_url, headers=self._headers(profile), timeout=8.0)
+            if resp.status_code == 200:
+                info = resp.json() or {}
+                status = str(info.get("status") or info.get("state") or "").lower()
+                output = str(info.get("output") or info.get("final_response") or "").strip()
+                if status in ("completed", "done", "succeeded"):
+                    if output:
+                        await self._bus.publish(session_id, "hermes", "message.final", {"text": output})
+                    await self._bus.publish(
+                        session_id,
+                        "hermes",
+                        "done",
+                        {"stop_reason": "end_turn", "usage": info.get("usage") or {}},
+                    )
+                    return
+                if status in ("failed", "error", "cancelled", "interrupted"):
+                    err = str(info.get("error") or f"Hermes kết thúc với trạng thái {status}.")
+                    if status in ("failed", "error"):
+                        await self._bus.publish(session_id, "hermes", "error", {"message": err})
+                    await self._bus.publish(session_id, "hermes", "done", {"stop_reason": status})
+                    return
+        except Exception as exc:
+            logger.debug("Hermes run reconcile GET failed for %s: %s", run_id, exc)
+
+        if timed_out:
+            with suppress(Exception):
+                await self._http.post(
+                    f"{self._config.hermes_base_url}{prefix}/v1/runs/{run_id}/cancel",
+                    headers=self._headers(profile),
+                    timeout=5.0,
+                )
+            await self._bus.publish(
+                session_id,
+                "hermes",
+                "error",
+                {
+                    "message": (
+                        f"Hermes im lặng quá {int(self.sse_idle_timeout_s)}s không có phản hồi — "
+                        "đã tự dừng để tránh treo vòng quay. Bạn có thể gửi lại lệnh."
+                    )
+                },
+            )
+            await self._bus.publish(session_id, "hermes", "done", {"stop_reason": "timeout"})
+        else:
+            await self._bus.publish(session_id, "hermes", "done", {"stop_reason": "end_turn"})
 
     async def _dispatch_hermes_event(
         self,
@@ -1035,7 +1145,7 @@ class HermesAdapter:
         prefix: str,
         sse_name: str,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> bool:
         ev_type = str(payload.get("event") or payload.get("type") or sse_name or "")
         if ev_type == "message.delta":
             delta = str(payload.get("delta") or "")
@@ -1110,6 +1220,7 @@ class HermesAdapter:
                 "done",
                 {"stop_reason": "end_turn", "usage": payload.get("usage") or {}},
             )
+            return True
         elif ev_type in ("run.failed", "run.cancelled", "run.interrupted"):
             if payload.get("error"):
                 await self._bus.publish(session_id, "hermes", "error", {"message": str(payload["error"])})
@@ -1128,6 +1239,8 @@ class HermesAdapter:
                     {"delta": "\n\n⚠️ Phiên làm việc đã bị gián đoạn trước khi hoàn tất."},
                 )
             await self._bus.publish(session_id, "hermes", "done", {"stop_reason": ev_type.split(".")[-1]})
+            return True
+        return False
 
     async def respond_approval(self, request_id: str, choice: str) -> bool:
         entry = self._approval_runs.pop(request_id, None)

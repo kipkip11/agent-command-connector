@@ -2,11 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
+import os
 import shutil
+import socket
+import subprocess
 import time
+import urllib.error
+import urllib.request
 import wave
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -25,6 +32,7 @@ class TtsVoiceOption:
     region: str
     style: str
     locale: str = "vi-VN"
+    rust_slug: str = ""
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -40,16 +48,24 @@ class TtsVoiceOption:
 
 
 CURATED_VOICES: tuple[TtsVoiceOption, ...] = (
-    TtsVoiceOption("vieneu:Trúc Ly", "Trúc Ly", "vieneu", "Nữ", "Miền Bắc", "Tự nhiên"),
-    TtsVoiceOption("vieneu:Ngọc Huyền", "Ngọc Huyền", "vieneu", "Nữ", "Miền Bắc", "Truyền cảm"),
-    TtsVoiceOption("vieneu:Hải Đăng", "Hải Đăng", "vieneu", "Nam", "Miền Bắc", "Tự nhiên"),
-    TtsVoiceOption("vieneu:Thiện Minh", "Thiện Minh", "vieneu", "Nam", "Miền Bắc", "Kể chuyện"),
-    TtsVoiceOption("vieneu:Mỹ Duyên", "Mỹ Duyên", "vieneu", "Nữ", "Miền Nam", "Kể chuyện"),
-    TtsVoiceOption("vieneu:Thùy Dung", "Thùy Dung", "vieneu", "Nữ", "Miền Nam", "Rõ ràng"),
-    TtsVoiceOption("vieneu:Thái Sơn", "Thái Sơn", "vieneu", "Nam", "Miền Nam", "Kể chuyện"),
-    TtsVoiceOption("vieneu:Adam", "Adam", "vieneu", "Nam", "Miền Nam", "Tự nhiên"),
-    TtsVoiceOption("vieneu:Ngọc Trân", "Ngọc Trân", "vieneu", "Nữ", "Miền Trung", "Tự nhiên"),
-    TtsVoiceOption("vieneu:Quang Sơn", "Quang Sơn", "vieneu", "Nam", "Miền Trung", "Tự nhiên"),
+    TtsVoiceOption("vieneu:Trúc Ly", "Trúc Ly", "vieneu", "Nữ", "Miền Bắc", "Tự nhiên", rust_slug="truc_ly"),
+    TtsVoiceOption("vieneu:Ngọc Huyền", "Ngọc Huyền", "vieneu", "Nữ", "Miền Bắc", "Truyền cảm", rust_slug="ngoc_huyen"),
+    TtsVoiceOption("vieneu:Hải Đăng", "Hải Đăng", "vieneu", "Nam", "Miền Bắc", "Tự nhiên", rust_slug="hai_dang"),
+    TtsVoiceOption("vieneu:Thiện Minh", "Thiện Minh", "vieneu", "Nam", "Miền Bắc", "Kể chuyện", rust_slug="thien_minh"),
+    TtsVoiceOption("vieneu:Mai Anh", "Mai Anh", "vieneu", "Nữ", "Miền Bắc", "Tin tức", rust_slug="mai_anh"),
+    TtsVoiceOption("vieneu:Hà My", "Hà My", "vieneu", "Nữ", "Miền Bắc", "Tự nhiên", rust_slug="ha_my"),
+    TtsVoiceOption("vieneu:Thiền Tâm Đức", "Thiền Tâm Đức", "vieneu", "Nam", "Miền Bắc", "Kể chuyện", rust_slug="thien_tam_duc"),
+    TtsVoiceOption("vieneu:Mỹ Duyên", "Mỹ Duyên", "vieneu", "Nữ", "Miền Nam", "Đọc truyện", rust_slug="my_duyen"),
+    TtsVoiceOption("vieneu:Thùy Dung", "Thùy Dung", "vieneu", "Nữ", "Miền Nam", "Tin tức", rust_slug="thuy_dung"),
+    TtsVoiceOption("vieneu:Thái Sơn", "Thái Sơn", "vieneu", "Nam", "Miền Nam", "Kể chuyện", rust_slug="thai_son"),
+    TtsVoiceOption("vieneu:Adam", "Adam", "vieneu", "Nam", "Miền Nam", "Tự nhiên", rust_slug="adam"),
+    TtsVoiceOption("vieneu:Adam bựa", "Adam bựa", "vieneu", "Nam", "Miền Bắc", "Hài hước", rust_slug="adam_bua"),
+    TtsVoiceOption("vieneu:Ngọc Trân", "Ngọc Trân", "vieneu", "Nữ", "Miền Trung", "Tự nhiên", rust_slug="ngoc_tran"),
+    TtsVoiceOption("vieneu:Quang Sơn", "Quang Sơn", "vieneu", "Nam", "Miền Trung", "Tự nhiên", rust_slug="quang_son"),
+    TtsVoiceOption("vieneu:Bảo Trang", "Bảo Trang", "vieneu", "Nữ", "Miền Bắc", "Tự nhiên", rust_slug="bao_trang"),
+    TtsVoiceOption("vieneu:Minh Đức", "Minh Đức", "vieneu", "Nam", "Miền Bắc", "Tin tức", rust_slug="minh_duc"),
+    TtsVoiceOption("vieneu:Kim Oanh", "Kim Oanh", "vieneu", "Nữ", "Miền Nam", "Đọc truyện", rust_slug="kim_oanh"),
+    TtsVoiceOption("vieneu:Đức Trí", "Đức Trí", "vieneu", "Nam", "Miền Nam", "Đọc truyện", rust_slug="duc_tri"),
     TtsVoiceOption("edge:vi-VN-HoaiMyNeural", "Hoài My (Edge)", "edge", "Nữ", "Miền Bắc", "Phát thanh"),
     TtsVoiceOption("edge:vi-VN-NamMinhNeural", "Nam Minh (Edge)", "edge", "Nam", "Miền Bắc", "Trầm ấm"),
     TtsVoiceOption(
@@ -64,6 +80,9 @@ CURATED_VOICES: tuple[TtsVoiceOption, ...] = (
 )
 
 _VOICE_MAP: dict[str, TtsVoiceOption] = {v.id: v for v in CURATED_VOICES}
+_RUST_SLUG_MAP: dict[str, str] = {
+    v.name.casefold(): v.rust_slug for v in CURATED_VOICES if v.rust_slug
+}
 
 
 @dataclass(frozen=True)
@@ -85,6 +104,46 @@ def _find_ffmpeg() -> str | None:
         if candidate and Path(candidate).is_file():
             return candidate
     return None
+
+
+def find_vieneu_rust_binary(explicit_path: str | Path | None = None) -> Path | None:
+    """Locate the VieNeu-TTS-Rust binary across macOS, Windows, and Linux."""
+    if explicit_path is not None:
+        p = Path(explicit_path).expanduser()
+        return p if p.is_file() else None
+    candidates: list[Path] = []
+    env_bin = os.environ.get("VIENEU_RUST_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    exe_name = "vieneu.exe" if os.name == "nt" else "vieneu"
+    candidates.append(Path.home() / ".agent-command" / "vieneu-rust" / exe_name)
+    which_bin = shutil.which("vieneu")
+    if which_bin:
+        candidates.append(Path(which_bin))
+    for p in candidates:
+        try:
+            if p.is_file():
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def _pick_rust_model_variant(bin_path: Path) -> str:
+    env_model = os.environ.get("VIENEU_RUST_MODEL", "").strip()
+    if env_model:
+        return env_model
+    home_dir = bin_path.parent
+    q8_path = home_dir / "models" / "vieneu-tts-v3-turbo" / "gguf" / "vieneu-v3-turbo-q8_0.gguf"
+    if q8_path.is_file():
+        return "q8"
+    return "base"
+
+
+def _pick_free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
 def _float_wav_to_pcm16_bytes(samples: Any, sample_rate: int) -> bytes:
@@ -144,17 +203,20 @@ async def _wav_to_mp3(wav_bytes: bytes, sample_rate: int = 48000) -> tuple[bytes
 
 
 class GatewayTtsService:
-    """Expressive local-first TTS service backed by VieNeu-TTS v3 Turbo (48kHz ONNX)
-    with automatic Microsoft Edge Neural fallback.
+    """Expressive local-first TTS service backed by VieNeu-TTS-Rust (48kHz Candle Q8,
+    on-demand with automatic RAM release), falling back to Python VieNeu ONNX and
+    Microsoft Edge Neural.
     """
 
     def __init__(
         self,
         *,
         default_voice: str = DEFAULT_VOICE_ID,
-        max_cache_entries: int = 32,
+        max_cache_entries: int = 48,
         vieneu_synthesizer: Callable[[str, str, float], Awaitable[tuple[bytes, str]]] | None = None,
         edge_synthesizer: Callable[[str, str], Awaitable[tuple[bytes, str]]] | None = None,
+        rust_bin_path: str | Path | None = None,
+        rust_idle_shutdown_sec: float = 240.0,
     ) -> None:
         self.default_voice = default_voice if default_voice in _VOICE_MAP else DEFAULT_VOICE_ID
         self._max_cache_entries = max(4, max_cache_entries)
@@ -165,12 +227,33 @@ class GatewayTtsService:
         self._custom_vieneu_synth = vieneu_synthesizer
         self._custom_edge_synth = edge_synthesizer
 
+        # On-demand VieNeu-TTS-Rust local HTTP daemon
+        self._rust_bin_override = rust_bin_path
+        self._rust_lock = asyncio.Lock()
+        self._rust_proc: asyncio.subprocess.Process | None = None
+        self._rust_port: int = 0
+        self._rust_idle_shutdown_sec = max(30.0, float(rust_idle_shutdown_sec))
+        self._rust_last_used_mono: float = 0.0
+        self._rust_idle_task: asyncio.Task[None] | None = None
+
+    def engine_info(self) -> dict[str, Any]:
+        rust_bin = find_vieneu_rust_binary(self._rust_bin_override)
+        return {
+            "engine": "vieneu-rust" if rust_bin is not None else "vieneu-python",
+            "rust_installed": rust_bin is not None,
+            "rust_binary": str(rust_bin) if rust_bin is not None else "",
+            "rust_model": _pick_rust_model_variant(rust_bin) if rust_bin is not None else "",
+            "rust_running": self._rust_proc is not None and self._rust_proc.returncode is None,
+        }
+
     def list_voices(self) -> list[dict[str, str]]:
         return [v.to_dict() for v in CURATED_VOICES]
 
     def resolve_voice_id(self, voice_id: str | None, locale: str = "vi-VN") -> str:
         raw = (voice_id or "").strip()
         if raw in _VOICE_MAP:
+            return raw
+        if raw.startswith("vieneu:") and len(raw) > len("vieneu:"):
             return raw
         if raw and ":" not in raw:
             if f"vieneu:{raw}" in _VOICE_MAP:
@@ -180,6 +263,10 @@ class GatewayTtsService:
         if locale.lower().startswith("en"):
             return "edge:en-US-AndrewMultilingualNeural"
         return self.default_voice
+
+    def _voice_name_to_rust_id(self, voice_name: str) -> str:
+        clean = voice_name.strip()
+        return _RUST_SLUG_MAP.get(clean.casefold(), clean)
 
     async def synthesize(
         self,
@@ -218,7 +305,7 @@ class GatewayTtsService:
 
         if provider == "vieneu":
             try:
-                audio_bytes, media_type = await self._synthesize_vieneu(
+                audio_bytes, media_type, used_provider = await self._synthesize_vieneu(
                     cleaned, voice_name, temperature=temperature
                 )
             except Exception as exc:
@@ -248,6 +335,173 @@ class GatewayTtsService:
         while len(self._cache) > self._max_cache_entries:
             self._cache.popitem(last=False)
 
+    # --- VieNeu-TTS-Rust Managed On-Demand Server ---
+
+    def _touch_rust_idle(self) -> None:
+        self._rust_last_used_mono = time.monotonic()
+        if self._rust_idle_task is not None and not self._rust_idle_task.done():
+            self._rust_idle_task.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+            self._rust_idle_task = loop.create_task(self._rust_idle_watchdog())
+        except RuntimeError:
+            self._rust_idle_task = None
+
+    async def _rust_idle_watchdog(self) -> None:
+        try:
+            await asyncio.sleep(self._rust_idle_shutdown_sec)
+            async with self._rust_lock:
+                if (
+                    self._rust_proc is not None
+                    and self._rust_proc.returncode is None
+                    and (time.monotonic() - self._rust_last_used_mono) >= self._rust_idle_shutdown_sec - 0.5
+                ):
+                    await self._terminate_rust_locked()
+        except asyncio.CancelledError:
+            return
+
+    async def _terminate_rust_locked(self) -> None:
+        proc = self._rust_proc
+        self._rust_proc = None
+        self._rust_port = 0
+        if self._rust_idle_task is not None and not self._rust_idle_task.done():
+            if self._rust_idle_task is not asyncio.current_task():
+                self._rust_idle_task.cancel()
+        self._rust_idle_task = None
+        if proc is None:
+            return
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except (asyncio.TimeoutError, TimeoutError):
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
+                with suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+    async def shutdown(self) -> None:
+        async with self._rust_lock:
+            await self._terminate_rust_locked()
+
+    async def _ensure_rust_server_locked(self, bin_path: Path) -> int:
+        if self._rust_proc is not None and self._rust_proc.returncode is None and self._rust_port > 0:
+            self._touch_rust_idle()
+            return self._rust_port
+
+        port = _pick_free_local_port()
+        model_variant = _pick_rust_model_variant(bin_path)
+        args = [
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--model",
+            model_variant,
+            "--idle-timeout",
+            "45",
+        ]
+        env = dict(os.environ)
+        env.setdefault("VIENEU_HOME", str(bin_path.parent))
+        ffmpeg_bin = _find_ffmpeg()
+        if ffmpeg_bin:
+            ff_dir = str(Path(ffmpeg_bin).parent)
+            if ff_dir not in env.get("PATH", ""):
+                env["PATH"] = f"{ff_dir}{os.pathsep}{env.get('PATH', '')}"
+
+        kwargs: dict[str, Any] = {
+            "cwd": str(bin_path.parent),
+            "stdout": asyncio.subprocess.DEVNULL,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": env,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+
+        self._rust_proc = await asyncio.create_subprocess_exec(str(bin_path), *args, **kwargs)
+        self._rust_port = port
+
+        health_url = f"http://127.0.0.1:{port}/health"
+
+        def _probe() -> bool:
+            try:
+                with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                    return resp.status == 200
+            except Exception:
+                return False
+
+        deadline = time.monotonic() + 8.0
+        ready = False
+        while time.monotonic() < deadline:
+            if self._rust_proc.returncode is not None:
+                break
+            if await asyncio.to_thread(_probe):
+                ready = True
+                break
+            await asyncio.sleep(0.15)
+
+        if not ready:
+            await self._terminate_rust_locked()
+            raise RuntimeError("VieNeu-TTS-Rust server failed to become healthy")
+
+        self._touch_rust_idle()
+        logger.info("VieNeu-TTS-Rust server ready on 127.0.0.1:%d (model=%s)", port, model_variant)
+        return port
+
+    async def _synthesize_vieneu_rust(
+        self,
+        bin_path: Path,
+        text: str,
+        voice_name: str,
+        *,
+        temperature: float = 0.82,
+    ) -> tuple[bytes, str]:
+        clamped_temp = max(0.4, min(1.05, float(temperature)))
+        rust_voice = self._voice_name_to_rust_id(voice_name)
+        async with self._rust_lock:
+            port = await self._ensure_rust_server_locked(bin_path)
+            url = f"http://127.0.0.1:{port}/v1/audio/speech"
+            wants_mp3 = _find_ffmpeg() is not None
+            fmt = "mp3" if wants_mp3 else "wav"
+            payload = json.dumps(
+                {
+                    "voice": rust_voice,
+                    "input": text,
+                    "response_format": fmt,
+                    "temperature": clamped_temp,
+                    "prosody": "auto",
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+
+            def _post(body: bytes) -> tuple[bytes, str]:
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=25.0) as resp:
+                    ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip()
+                    data = resp.read()
+                    if not data:
+                        raise RuntimeError("VieNeu-TTS-Rust returned empty audio")
+                    return data, ctype or ("audio/mpeg" if fmt == "mp3" else "audio/wav")
+
+            try:
+                audio_bytes, media_type = await asyncio.to_thread(_post, payload)
+            except Exception:
+                # Retry once on fresh daemon if previous server crashed or restarted
+                await self._terminate_rust_locked()
+                port = await self._ensure_rust_server_locked(bin_path)
+                url = f"http://127.0.0.1:{port}/v1/audio/speech"
+                audio_bytes, media_type = await asyncio.to_thread(_post, payload)
+
+            self._touch_rust_idle()
+            return audio_bytes, media_type
+
     async def _ensure_vieneu_loaded(self) -> Any:
         if self._vieneu_model is not None:
             return self._vieneu_model
@@ -270,9 +524,23 @@ class GatewayTtsService:
         voice_name: str,
         *,
         temperature: float = 0.82,
-    ) -> tuple[bytes, str]:
+    ) -> tuple[bytes, str, str]:
         if self._custom_vieneu_synth is not None:
-            return await self._custom_vieneu_synth(text, voice_name, temperature)
+            audio, mime = await self._custom_vieneu_synth(text, voice_name, temperature)
+            return audio, mime, "vieneu"
+
+        rust_bin = find_vieneu_rust_binary(self._rust_bin_override)
+        if rust_bin is not None:
+            try:
+                audio, mime = await self._synthesize_vieneu_rust(
+                    rust_bin,
+                    text,
+                    voice_name,
+                    temperature=temperature,
+                )
+                return audio, mime, "vieneu-rust"
+            except Exception as exc:
+                logger.warning("VieNeu-TTS-Rust failed (%s), falling back to Python VieNeu", exc)
 
         model = await self._ensure_vieneu_loaded()
         clamped_temp = max(0.4, min(1.05, float(temperature)))
@@ -289,7 +557,8 @@ class GatewayTtsService:
                 return _float_wav_to_pcm16_bytes(samples, sr), sr
 
             wav_bytes, sr = await asyncio.to_thread(_run_infer)
-        return await _wav_to_mp3(wav_bytes, sample_rate=sr)
+        audio, mime = await _wav_to_mp3(wav_bytes, sample_rate=sr)
+        return audio, mime, "vieneu"
 
     async def _synthesize_edge(self, text: str, edge_voice: str) -> tuple[bytes, str]:
         if self._custom_edge_synth is not None:

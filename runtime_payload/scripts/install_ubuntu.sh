@@ -143,6 +143,12 @@ else
   echo "⚠️ systemctl not found; start manually with: $VENV_DIR/bin/python -u $WATCHDOG_DST"
 fi
 
+# Best-effort Freefall Voice + Screen MCP runtime setup (isolated venv, non-blocking)
+if [ -f "$SCRIPTS_DIR/setup_freefall.py" ]; then
+  echo "Setting up Freefall MCP runtime (Ubuntu/Linux)..."
+  "$VENV_DIR/bin/python" "$SCRIPTS_DIR/setup_freefall.py" || echo "⚠️ Freefall setup skipped (non-fatal)"
+fi
+
 QR_FLAGS=""
 if [ "${OPEN_QR_BROWSER:-1}" = "1" ]; then QR_FLAGS="--open-browser"; fi
 "$VENV_DIR/bin/python" "$SCRIPTS_DIR/print_pairing_qr.py" $QR_FLAGS "${PUBLIC_TUNNEL_URL:-}" "${RELAY_MACHINE_NAME:-$(hostname)}"

@@ -242,6 +242,17 @@ if ($HubUrl) {
     Write-Host "[Hub] Connected outbound to Hub Relay: $HubUrl (no Cloudflare Tunnel needed on Windows!)"
 }
 
+# Best-effort Freefall Voice + Screen MCP runtime setup (isolated venv, non-blocking)
+$FreefallSetup = Join-Path $ScriptsDir "setup_freefall.py"
+if (Test-Path $FreefallSetup) {
+    Write-Host "Setting up Freefall MCP runtime (Windows)..."
+    try {
+        & $VenvPy $FreefallSetup
+    } catch {
+        Write-Host "[WARN] Freefall setup skipped: $($_.Exception.Message)"
+    }
+}
+
 if ($OpenBrowser) {
     $QrHtml = Join-Path $StateDir "pairing_qr.html"
     if (Test-Path $QrHtml) {

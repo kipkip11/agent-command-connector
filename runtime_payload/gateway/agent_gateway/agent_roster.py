@@ -1457,46 +1457,53 @@ class AgentRosterManager:
 
         aios_header = ""
         aios_hub = getattr(rt, "aios_hub", None)
+        aios_member_tier = "full"
         if (
             str(group.get("mode") or "") != "aios_pro"
             and aios_hub is not None
             and aios_hub.is_auto_sessions_enabled()
         ):
-            with suppress(Exception):
-                aios_ctx = await asyncio.to_thread(
-                    aios_hub.ensure_session_task,
-                    engine=engine,
-                    session_id=sid,
-                    cwd=cwd,
-                    title=f"[Nhóm {group['name']}] {mname}: {prompt_text[:60]}",
-                    project_id=group_id,
-                )
-                if aios_ctx.get("ok"):
-                    if aios_ctx.get("budget_blocked"):
-                        reason = str(aios_ctx.get("budget_reason") or "Vượt ngân sách AI-OS PRO.")
-                        self._active_member_sessions.get(group_id, set()).discard((engine, sid))
-                        rt.store.update_session_status(sid, "idle")
-                        st_b = self._set_member_state(
-                            group_id,
-                            aid,
-                            state="failed",
-                            elapsed_s=time.monotonic() - t0,
-                            error_code="budget_blocked",
-                            error_detail=reason,
-                            session_id=sid,
-                        )
-                        self._emit_progress(rt, group_id, st_b)
-                        return {
-                            "ok": False,
-                            "agent_id": aid,
-                            "name": mname,
-                            "engine": engine,
-                            "error_code": "budget_blocked",
-                            "error_detail": reason,
-                            "output": f"⚠️ **{mname} bị chặn bởi AI-OS PRO Budget Gate**: {reason}",
-                            "elapsed_s": time.monotonic() - t0,
-                        }
-                    aios_header = str(aios_ctx.get("header") or "").strip()
+            aios_intent = aios_hub.classify_aios_intent(
+                prompt_text,
+                has_active_task=aios_hub.has_session_task(engine, sid),
+            )
+            aios_member_tier = str(aios_intent.get("tier") or "light")
+            if aios_member_tier == "full":
+                with suppress(Exception):
+                    aios_ctx = await asyncio.to_thread(
+                        aios_hub.ensure_session_task,
+                        engine=engine,
+                        session_id=sid,
+                        cwd=cwd,
+                        title=f"[Nhóm {group['name']}] {mname}: {prompt_text[:60]}",
+                        project_id=group_id,
+                    )
+                    if aios_ctx.get("ok"):
+                        if aios_ctx.get("budget_blocked"):
+                            reason = str(aios_ctx.get("budget_reason") or "Vượt ngân sách AI-OS PRO.")
+                            self._active_member_sessions.get(group_id, set()).discard((engine, sid))
+                            rt.store.update_session_status(sid, "idle")
+                            st_b = self._set_member_state(
+                                group_id,
+                                aid,
+                                state="failed",
+                                elapsed_s=time.monotonic() - t0,
+                                error_code="budget_blocked",
+                                error_detail=reason,
+                                session_id=sid,
+                            )
+                            self._emit_progress(rt, group_id, st_b)
+                            return {
+                                "ok": False,
+                                "agent_id": aid,
+                                "name": mname,
+                                "engine": engine,
+                                "error_code": "budget_blocked",
+                                "error_detail": reason,
+                                "output": f"⚠️ **{mname} bị chặn bởi AI-OS PRO Budget Gate**: {reason}",
+                                "elapsed_s": time.monotonic() - t0,
+                            }
+                        aios_header = str(aios_ctx.get("header") or "").strip()
 
         parts: list[str] = [
             f"[NHÓM MULTI-AGENT: {group['name']} | Vai trò của bạn: {mname} ({member.get('role_in_group') or engine})]",
@@ -1504,6 +1511,17 @@ class AgentRosterManager:
         ]
         if aios_header:
             parts.append(aios_header)
+        try:
+            if getattr(rt, "studio_vault", None) is not None:
+                vault_hint = await asyncio.to_thread(
+                    rt.studio_vault.build_capability_prompt_hint,
+                    prompt_text,
+                    agent_id=engine,
+                )
+                if vault_hint:
+                    parts.append(vault_hint)
+        except Exception:
+            pass
         if capsule:
             parts.append(f"[Bộ nhớ chung dự án]:\n{capsule}")
         if shared_context:
@@ -2096,188 +2114,229 @@ class AgentRosterManager:
                 elif mode == "aios_pro" and getattr(rt, "aios_hub", None) is not None:
                     aios = rt.aios_hub
                     cwd = str(group.get("workspace_cwd") or "")
-                    policy = await asyncio.to_thread(
-                        aios.get_effective_policy,
-                        project_id=group_id,
-                        group_id=group_id,
-                    )
-                    pcfg = policy.get("config") if isinstance(policy.get("config"), dict) else {}
-                    stages = [str(s).strip().lstrip("@").lower() for s in (pcfg.get("pipeline_stages") or ["assistant", "analyst", "reviewer", "designer", "developer", "qc"])]
-                    budget_cfg = pcfg.get("budget") if isinstance(pcfg.get("budget"), dict) else {}
-                    qc_cfg = pcfg.get("qc") if isinstance(pcfg.get("qc"), dict) else {}
+                    group_intent = aios.classify_aios_intent(clean)
+                    effective_clean = str(group_intent.get("clean_prompt") or clean)
+                    group_tier = str(group_intent.get("tier") or "light")
 
-                    task_res = await asyncio.to_thread(
-                        aios.call,
-                        "create_task",
-                        {
-                            "project_id": group_id,
-                            "title": clean[:120],
-                            "description": clean,
-                            "priority": "P2",
-                            "cwd": cwd,
-                            "max_calls": int(budget_cfg.get("max_calls") or 12),
-                            "max_input_tokens": int(budget_cfg.get("max_input_tokens") or 80000),
-                            "max_output_tokens": int(budget_cfg.get("max_output_tokens") or 20000),
-                        },
-                        engine="groups",
-                    )
-                    task_id = str(task_res.get("task_id") or "")
-                    if task_id:
-                        for st_next in ("TRIAGED", "READY", "RUNNING"):
-                            await asyncio.to_thread(
-                                aios.call,
-                                "transition_task",
-                                {"task_id": task_id, "to_state": st_next, "actor": "orchestrator", "reason": f"Group {group['name']} (aios_pro)"},
-                                engine="groups",
-                            )
+                    if group_tier != "full":
+                        # Fast-Path for greetings / lightweight Q&A: single responder, no task/pipeline/QC overhead
+                        roled_online = [
+                            (aios.infer_role_id(m), m)
+                            for m in selected
+                            if (health.get(m["agent_id"]) or {}).get("online", True)
+                        ]
+                        responder = next((m for rid, m in roled_online if rid == "assistant"), None)
+                        if responder is None:
+                            lead_id = str(group.get("lead_agent_id") or "")
+                            responder = next((m for _, m in roled_online if m["agent_id"] == lead_id), None)
+                        if responder is None:
+                            responder = roled_online[0][1] if roled_online else selected[0]
 
-                    # Map members to AI-OS PRO roles & order according to active policy `pipeline_stages`
-                    roled_members = [(aios.infer_role_id(m), m) for m in selected]
-                    ordered_plan: list[tuple[str, dict[str, Any]]] = []
-                    used_aids: set[str] = set()
-                    for stg in stages:
-                        for rid, m in roled_members:
-                            if rid == stg and m["agent_id"] not in used_aids:
-                                ordered_plan.append((rid, m))
-                                used_aids.add(m["agent_id"])
-                    if not ordered_plan:
-                        ordered_plan = roled_members
+                        for other in selected:
+                            if other["agent_id"] != responder["agent_id"]:
+                                st_idle = self._set_member_state(group_id, other["agent_id"], state="idle")
+                                self._emit_progress(rt, group_id, st_idle)
 
-                    preset_lbl = str(policy.get("preset") or "standard")
-                    pol_ver = policy.get("version", 1)
-                    stage_summary = " → ".join(f"@{r} ({m['name']})" for r, m in ordered_plan)
-                    self.append_group_message(
-                        group_id,
-                        sender_role="system",
-                        sender_name="AI-OS PRO",
-                        content=(
-                            f"🛡️ **Khởi chạy AI-OS PRO** · Task: `{task_id or 'N/A'}` · Policy: **`{preset_lbl}` v{pol_ver}**\n"
-                            f"- Luồng vai trò: {stage_summary}\n"
-                            f"- Budget mode: `{budget_cfg.get('mode', 'warn')}` · User duyệt COMPLETED: `{'Bật' if qc_cfg.get('require_user_approval') else 'Theo QC Gate'}`"
-                        ),
-                        meta={"kind": "aios_start", "task_id": task_id, "policy_preset": preset_lbl},
-                    )
-                    self._emit_updated(rt, group_id, "aios_started")
-
-                    acc = capsule
-                    has_qc_member = False
-                    budget_blocked = False
-                    budget_mode = str(budget_cfg.get("mode") or "warn")
-
-                    for rid, m in ordered_plan:
-                        if rid == "qc":
-                            has_qc_member = True
-                        role_contract = aios.build_role_prompt(rid, policy=policy, task_id=task_id)
-                        step_prompt = f"{role_contract}\n\n[Yêu cầu gốc]:\n{clean}"
                         res = await self._run_member_streaming(
                             rt,
                             group,
-                            m,
-                            step_prompt,
+                            responder,
+                            effective_clean,
                             health_map=health,
-                            shared_context=acc,
+                            shared_context=capsule,
                         )
-                        _post_res(m, res, extra_meta={"aios_role": rid, "task_id": task_id})
+                        _post_res(
+                            responder,
+                            res,
+                            extra_meta={
+                                "aios_fast_path": True,
+                                "aios_tier": group_tier,
+                                "aios_reason": str(group_intent.get("reason") or ""),
+                            },
+                        )
+                    else:
+                        policy = await asyncio.to_thread(
+                            aios.get_effective_policy,
+                            project_id=group_id,
+                            group_id=group_id,
+                        )
+                        pcfg = policy.get("config") if isinstance(policy.get("config"), dict) else {}
+                        stages = [str(s).strip().lstrip("@").lower() for s in (pcfg.get("pipeline_stages") or ["assistant", "analyst", "reviewer", "designer", "developer", "qc"])]
+                        budget_cfg = pcfg.get("budget") if isinstance(pcfg.get("budget"), dict) else {}
+                        qc_cfg = pcfg.get("qc") if isinstance(pcfg.get("qc"), dict) else {}
 
-                        # Record token estimate & enforce budget gate
-                        in_est = max(1, (len(step_prompt) + len(acc)) // 4)
-                        out_est = max(0, len(str(res.get("output") or "")) // 4)
+                        task_res = await asyncio.to_thread(
+                            aios.call,
+                            "create_task",
+                            {
+                                "project_id": group_id,
+                                "title": effective_clean[:120],
+                                "description": effective_clean,
+                                "priority": "P2",
+                                "cwd": cwd,
+                                "max_calls": int(budget_cfg.get("max_calls") or 12),
+                                "max_input_tokens": int(budget_cfg.get("max_input_tokens") or 80000),
+                                "max_output_tokens": int(budget_cfg.get("max_output_tokens") or 20000),
+                            },
+                            engine="groups",
+                        )
+                        task_id = str(task_res.get("task_id") or "")
                         if task_id:
-                            usage_res = await asyncio.to_thread(
-                                aios.call,
-                                "record_usage",
-                                {
-                                    "project_id": group_id,
-                                    "task_id": task_id,
-                                    "session_id": group_id,
-                                    "agent": rid,
-                                    "provider": str(m.get("engine") or "group"),
-                                    "model": str(m.get("engine") or ""),
-                                    "input_tokens": in_est,
-                                    "output_tokens": out_est,
-                                    "latency_ms": int(float(res.get("elapsed_s") or 0) * 1000),
-                                    "status": "ok" if res["ok"] else "error",
-                                },
-                                engine=str(m.get("engine") or "groups"),
-                            )
-                            bchk = usage_res.get("budget") if isinstance(usage_res, dict) else None
-                            if isinstance(bchk, dict) and bchk.get("exceeded"):
-                                self.append_group_message(
-                                    group_id,
-                                    sender_role="system",
-                                    sender_name="AI-OS PRO Budget",
-                                    content=f"⚠️ **Cảnh báo ngân sách** (`{task_id}`): {bchk.get('reason')}",
-                                    meta={"kind": "aios_budget", "task_id": task_id},
-                                )
-                                if budget_mode == "block":
-                                    budget_blocked = True
-                                    await asyncio.to_thread(
-                                        aios.call,
-                                        "transition_task",
-                                        {"task_id": task_id, "to_state": "BLOCKED_BUDGET", "actor": "orchestrator", "reason": str(bchk.get("reason") or "Budget exceeded")},
-                                        engine="groups",
-                                    )
-                                    break
-
-                        if res["ok"]:
-                            acc = (acc + f"\n- [@{rid} · {m['name']}]: {res['output'][:600]}").strip()[-2200:]
-                        elif task_id:
-                            await asyncio.to_thread(
-                                aios.call,
-                                "log_error",
-                                {
-                                    "task_id": task_id,
-                                    "agent": rid,
-                                    "category": "external_api_failure" if res.get("error_code") in ("quota", "offline", "timeout") else "invalid_output",
-                                    "symptom": str(res.get("error_detail") or res.get("output") or "")[:300],
-                                },
-                                engine=str(m.get("engine") or "groups"),
-                            )
-
-                    if task_id and not budget_blocked:
-                        for st_next in ("VALIDATING", "QC_PENDING", "QC_RUNNING"):
-                            await asyncio.to_thread(
-                                aios.call,
-                                "transition_task",
-                                {"task_id": task_id, "to_state": st_next, "actor": "orchestrator", "reason": "Chuyển sang kiểm tra QC Gate"},
-                                engine="groups",
-                            )
-                        qc_res = await asyncio.to_thread(
-                            aios.call,
-                            "qc_evaluate",
-                            {"task_id": task_id, "cwd": cwd, "check_scope": bool(cwd)},
-                            engine="groups",
-                        )
-                        qc_status = str(qc_res.get("qc_status") or "BLOCKED").upper()
-                        next_state = "PASSED" if qc_status == "PASS" else ("FAILED" if qc_status == "FAIL" else "BLOCKED")
-                        await asyncio.to_thread(
-                            aios.call,
-                            "transition_task",
-                            {"task_id": task_id, "to_state": next_state, "actor": "qc", "reason": str(qc_res.get("decision") or "")},
-                            engine="groups",
-                        )
-                        final_note = ""
-                        if qc_status == "PASS":
-                            if has_qc_member and qc_cfg.get("allow_qc_complete", True) and not qc_cfg.get("require_user_approval", False):
+                            for st_next in ("TRIAGED", "READY", "RUNNING"):
                                 await asyncio.to_thread(
                                     aios.call,
                                     "transition_task",
-                                    {"task_id": task_id, "to_state": "COMPLETED", "actor": "qc", "reason": "QC Gate PASS"},
+                                    {"task_id": task_id, "to_state": st_next, "actor": "orchestrator", "reason": f"Group {group['name']} (aios_pro)"},
                                     engine="groups",
                                 )
-                                final_note = "\n- Trạng thái cuối: **`COMPLETED`** (QC Gate PASS)."
-                            else:
-                                final_note = "\n- Trạng thái cuối: **`PASSED`** — chờ bạn duyệt **`COMPLETED`** trong màn **AI-OS PRO**."
-                        else:
-                            final_note = f"\n- Trạng thái cuối: **`{next_state}`** — {qc_res.get('decision', '')}"
+
+                        # Map members to AI-OS PRO roles & order according to active policy `pipeline_stages`
+                        roled_members = [(aios.infer_role_id(m), m) for m in selected]
+                        ordered_plan: list[tuple[str, dict[str, Any]]] = []
+                        used_aids: set[str] = set()
+                        for stg in stages:
+                            for rid, m in roled_members:
+                                if rid == stg and m["agent_id"] not in used_aids:
+                                    ordered_plan.append((rid, m))
+                                    used_aids.add(m["agent_id"])
+                        if not ordered_plan:
+                            ordered_plan = roled_members
+
+                        preset_lbl = str(policy.get("preset") or "standard")
+                        pol_ver = policy.get("version", 1)
+                        stage_summary = " → ".join(f"@{r} ({m['name']})" for r, m in ordered_plan)
                         self.append_group_message(
                             group_id,
                             sender_role="system",
-                            sender_name="AI-OS PRO QC Gate",
-                            content=f"🧪 **Kết quả QC Gate (`{task_id}`): `{qc_status}`**{final_note}",
-                            meta={"kind": "aios_qc", "task_id": task_id, "qc_status": qc_status},
+                            sender_name="AI-OS PRO",
+                            content=(
+                                f"🛡️ **Khởi chạy AI-OS PRO** · Task: `{task_id or 'N/A'}` · Policy: **`{preset_lbl}` v{pol_ver}**\n"
+                                f"- Luồng vai trò: {stage_summary}\n"
+                                f"- Budget mode: `{budget_cfg.get('mode', 'warn')}` · User duyệt COMPLETED: `{'Bật' if qc_cfg.get('require_user_approval') else 'Theo QC Gate'}`"
+                            ),
+                            meta={"kind": "aios_start", "task_id": task_id, "policy_preset": preset_lbl},
                         )
-                        self._emit_updated(rt, group_id, "aios_qc_done")
+                        self._emit_updated(rt, group_id, "aios_started")
+
+                        acc = capsule
+                        has_qc_member = False
+                        budget_blocked = False
+                        budget_mode = str(budget_cfg.get("mode") or "warn")
+
+                        for rid, m in ordered_plan:
+                            if rid == "qc":
+                                has_qc_member = True
+                            role_contract = aios.build_role_prompt(rid, policy=policy, task_id=task_id)
+                            step_prompt = f"{role_contract}\n\n[Yêu cầu gốc]:\n{effective_clean}"
+                            res = await self._run_member_streaming(
+                                rt,
+                                group,
+                                m,
+                                step_prompt,
+                                health_map=health,
+                                shared_context=acc,
+                            )
+                            _post_res(m, res, extra_meta={"aios_role": rid, "task_id": task_id})
+
+                            # Record token estimate & enforce budget gate
+                            in_est = max(1, (len(step_prompt) + len(acc)) // 4)
+                            out_est = max(0, len(str(res.get("output") or "")) // 4)
+                            if task_id:
+                                usage_res = await asyncio.to_thread(
+                                    aios.call,
+                                    "record_usage",
+                                    {
+                                        "project_id": group_id,
+                                        "task_id": task_id,
+                                        "session_id": group_id,
+                                        "agent": rid,
+                                        "provider": str(m.get("engine") or "group"),
+                                        "model": str(m.get("engine") or ""),
+                                        "input_tokens": in_est,
+                                        "output_tokens": out_est,
+                                        "latency_ms": int(float(res.get("elapsed_s") or 0) * 1000),
+                                        "status": "ok" if res["ok"] else "error",
+                                    },
+                                    engine=str(m.get("engine") or "groups"),
+                                )
+                                bchk = usage_res.get("budget") if isinstance(usage_res, dict) else None
+                                if isinstance(bchk, dict) and bchk.get("exceeded"):
+                                    self.append_group_message(
+                                        group_id,
+                                        sender_role="system",
+                                        sender_name="AI-OS PRO Budget",
+                                        content=f"⚠️ **Cảnh báo ngân sách** (`{task_id}`): {bchk.get('reason')}",
+                                        meta={"kind": "aios_budget", "task_id": task_id},
+                                    )
+                                    if budget_mode == "block":
+                                        budget_blocked = True
+                                        await asyncio.to_thread(
+                                            aios.call,
+                                            "transition_task",
+                                            {"task_id": task_id, "to_state": "BLOCKED_BUDGET", "actor": "orchestrator", "reason": str(bchk.get("reason") or "Budget exceeded")},
+                                            engine="groups",
+                                        )
+                                        break
+
+                            if res["ok"]:
+                                acc = (acc + f"\n- [@{rid} · {m['name']}]: {res['output'][:600]}").strip()[-2200:]
+                            elif task_id:
+                                await asyncio.to_thread(
+                                    aios.call,
+                                    "log_error",
+                                    {
+                                        "task_id": task_id,
+                                        "agent": rid,
+                                        "category": "external_api_failure" if res.get("error_code") in ("quota", "offline", "timeout") else "invalid_output",
+                                        "symptom": str(res.get("error_detail") or res.get("output") or "")[:300],
+                                    },
+                                    engine=str(m.get("engine") or "groups"),
+                                )
+
+                        if task_id and not budget_blocked:
+                            for st_next in ("VALIDATING", "QC_PENDING", "QC_RUNNING"):
+                                await asyncio.to_thread(
+                                    aios.call,
+                                    "transition_task",
+                                    {"task_id": task_id, "to_state": st_next, "actor": "orchestrator", "reason": "Chuyển sang kiểm tra QC Gate"},
+                                    engine="groups",
+                                )
+                            qc_res = await asyncio.to_thread(
+                                aios.call,
+                                "qc_evaluate",
+                                {"task_id": task_id, "cwd": cwd, "check_scope": bool(cwd)},
+                                engine="groups",
+                            )
+                            qc_status = str(qc_res.get("qc_status") or "BLOCKED").upper()
+                            next_state = "PASSED" if qc_status == "PASS" else ("FAILED" if qc_status == "FAIL" else "BLOCKED")
+                            await asyncio.to_thread(
+                                aios.call,
+                                "transition_task",
+                                {"task_id": task_id, "to_state": next_state, "actor": "qc", "reason": str(qc_res.get("decision") or "")},
+                                engine="groups",
+                            )
+                            final_note = ""
+                            if qc_status == "PASS":
+                                if has_qc_member and qc_cfg.get("allow_qc_complete", True) and not qc_cfg.get("require_user_approval", False):
+                                    await asyncio.to_thread(
+                                        aios.call,
+                                        "transition_task",
+                                        {"task_id": task_id, "to_state": "COMPLETED", "actor": "qc", "reason": "QC Gate PASS"},
+                                        engine="groups",
+                                    )
+                                    final_note = "\n- Trạng thái cuối: **`COMPLETED`** (QC Gate PASS)."
+                                else:
+                                    final_note = "\n- Trạng thái cuối: **`PASSED`** — chờ bạn duyệt **`COMPLETED`** trong màn **AI-OS PRO**."
+                            else:
+                                final_note = f"\n- Trạng thái cuối: **`{next_state}`** — {qc_res.get('decision', '')}"
+                            self.append_group_message(
+                                group_id,
+                                sender_role="system",
+                                sender_name="AI-OS PRO QC Gate",
+                                content=f"🧪 **Kết quả QC Gate (`{task_id}`): `{qc_status}`**{final_note}",
+                                meta={"kind": "aios_qc", "task_id": task_id, "qc_status": qc_status},
+                            )
+                            self._emit_updated(rt, group_id, "aios_qc_done")
 
                 elif mode == "sequential_pipeline" or len(selected) == 1:
                     acc = capsule

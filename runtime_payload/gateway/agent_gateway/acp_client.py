@@ -89,6 +89,14 @@ class AcpSessionBusyError(AcpError):
     """Raised when a new prompt is submitted to an ACP session that is already running."""
 
 
+class _AcpTurnStalledError(AcpError):
+    """Raised internally when an in-flight ACP session/prompt produces no activity beyond stall_timeout_s."""
+
+    def __init__(self, message: str, *, idle_seconds: float = 0.0) -> None:
+        super().__init__(message)
+        self.idle_seconds = idle_seconds
+
+
 class AcpClient:
     """Async newline-delimited JSON-RPC 2.0 client for ACP v1 stdio servers."""
 
@@ -451,11 +459,16 @@ class AcpAdapterBase:
         self._reverse_aliases: dict[str, str] = {}
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
         self._turn_metrics: dict[str, dict[str, int]] = {}
+        self._turn_activity: dict[str, dict[str, Any]] = {}
         self._pending_futures: dict[str, tuple[asyncio.Future[str], list[dict[str, Any]], str]] = {}
         self._list_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._shutting_down: bool = False
         self._user_cancelled_sessions: set[str] = set()
         self.max_empty_turn_retries: int = 2
+        self.heartbeat_interval_s: float = 20.0
+        self.stall_timeout_s: float = 150.0
+        self.tool_stall_timeout_s: float = 420.0
+        self.max_stall_recoveries: int = 1
 
     @property
     def is_configured(self) -> bool:
@@ -499,6 +512,9 @@ class AcpAdapterBase:
 
         kind = str(update.get("sessionUpdate") or "")
         metrics = self._turn_metrics.get(session_id)
+        activity = self._turn_activity.get(session_id)
+        if activity is not None:
+            activity["last_event_at"] = time.monotonic()
         if kind == "agent_message_chunk":
             text = extract_acp_text_blocks(update.get("content"))
             if text:
@@ -525,6 +541,14 @@ class AcpAdapterBase:
             title = str(update.get("title") or update.get("name") or "Tool")
             status = str(update.get("status") or ("running" if kind == "tool_call" else "updated"))
             ev_type = "tool.started" if kind == "tool_call" else ("tool.completed" if status in ("completed", "failed", "error") else "tool.updated")
+            if activity is not None:
+                if ev_type == "tool.started":
+                    activity["active_tools"] = int(activity.get("active_tools") or 0) + 1
+                    activity["last_tool_title"] = title
+                elif ev_type == "tool.completed":
+                    activity["active_tools"] = max(0, int(activity.get("active_tools") or 0) - 1)
+                elif title and title != "Tool":
+                    activity["last_tool_title"] = title
             preview = _summarize_tool_preview(update.get("rawInput"))
             payload: dict[str, Any] = {
                 "tool_call_id": tool_id,
@@ -596,6 +620,10 @@ class AcpAdapterBase:
         await self._bus.add_approval(approval)
         await self._bus.publish(session_id, self.engine_id, "approval.request", approval.model_dump())
 
+        act = self._turn_activity.get(session_id)
+        if act is not None:
+            act["waiting_approval"] = True
+            act["last_event_at"] = time.monotonic()
         try:
             choice = await asyncio.wait_for(fut, timeout=600.0)
         except (asyncio.TimeoutError, asyncio.CancelledError):
@@ -609,6 +637,9 @@ class AcpAdapterBase:
             choice = "deny"
         finally:
             self._pending_futures.pop(req_id, None)
+            if act is not None:
+                act["waiting_approval"] = False
+                act["last_event_at"] = time.monotonic()
 
         return map_choice_to_acp_outcome(choice, options)
 
@@ -868,24 +899,127 @@ class AcpAdapterBase:
             except Exception:
                 pass
 
-        # Priority 2: On the very first prompt of a brand-new session (non-handoff), inject compact
-        # cross-engine workspace episodes from MemoryHub so switching engines never causes amnesia!
+        # Priority 2: On the very first substantive prompt of a brand-new session (non-handoff),
+        # inject compact cross-engine workspace episodes from MemoryHub so switching engines never
+        # causes amnesia — while skipping trivial greetings ("hi", "ok"...) so they stay 0-overhead
+        # and lazily recalling on the next substantive turn.
         if not consumed_handoff and target_sid in self._fresh_unseeded_sessions:
-            self._fresh_unseeded_sessions.discard(target_sid)
-            if self._memory_hub is not None and effective_prompt == prompt and resume_cwd:
-                try:
-                    ws_seed = await asyncio.to_thread(
-                        self._memory_hub.build_workspace_recall_seed,
-                        resume_cwd,
-                        exclude_session_id=session_id,
-                        exclude_engine="hq" if self.engine_id == "hq" else None,
-                    )
-                    if ws_seed:
-                        effective_prompt = f"{ws_seed}\n\n[Yêu cầu hiện tại của người dùng:]\n{prompt}"
-                except Exception:
-                    pass
+            from .aios_hub import AiosHub
+
+            if AiosHub.classify_aios_intent(prompt).get("tier") != "bypass":
+                self._fresh_unseeded_sessions.discard(target_sid)
+                if self._memory_hub is not None and effective_prompt == prompt and resume_cwd:
+                    try:
+                        ws_seed = await asyncio.to_thread(
+                            self._memory_hub.build_workspace_recall_seed,
+                            resume_cwd,
+                            exclude_session_id=session_id,
+                            exclude_engine="hq" if self.engine_id == "hq" else None,
+                        )
+                        if ws_seed:
+                            effective_prompt = f"{ws_seed}\n\n[Yêu cầu hiện tại của người dùng:]\n{prompt}"
+                    except Exception:
+                        pass
 
         return target_sid, effective_prompt
+
+    async def _prompt_with_watchdog(
+        self,
+        session_id: str,
+        target_sid: str,
+        run_id: str,
+        prompt_text: str,
+    ) -> Any:
+        """Run ACP `session/prompt` with live progress heartbeats and an inactivity stall guard."""
+        now = time.monotonic()
+        act = self._turn_activity.setdefault(
+            session_id,
+            {
+                "last_event_at": now,
+                "active_tools": 0,
+                "last_tool_title": "",
+                "waiting_approval": False,
+            },
+        )
+        act["last_event_at"] = now
+        act["active_tools"] = 0
+        act["waiting_approval"] = False
+
+        prompt_task = asyncio.create_task(
+            self._client.request(
+                "session/prompt",
+                {
+                    "sessionId": target_sid,
+                    "prompt": [{"type": "text", "text": prompt_text}],
+                },
+                timeout=0.0,
+            )
+        )
+        hb_interval = max(0.05, float(self.heartbeat_interval_s))
+        poll_step = min(hb_interval, 5.0)
+        last_hb_at = now
+        try:
+            while not prompt_task.done():
+                done, _ = await asyncio.wait({prompt_task}, timeout=poll_step)
+                if done:
+                    break
+                cur = time.monotonic()
+                if act.get("waiting_approval"):
+                    act["last_event_at"] = cur
+                    last_hb_at = cur
+                    continue
+                idle_s = max(0.0, cur - float(act.get("last_event_at") or cur))
+                in_tool = int(act.get("active_tools") or 0) > 0
+                limit = float(self.tool_stall_timeout_s if in_tool else self.stall_timeout_s)
+                if limit > 0 and idle_s >= limit:
+                    logger.warning(
+                        "ACP %s session %s stalled after %.1fs of silence (in_tool=%s, tool=%s); cancelling stuck prompt",
+                        self.engine_id,
+                        session_id,
+                        idle_s,
+                        in_tool,
+                        act.get("last_tool_title") or "",
+                    )
+                    with contextlib.suppress(Exception):
+                        await self._client.notify("session/cancel", {"sessionId": target_sid})
+                    prompt_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await prompt_task
+                    raise _AcpTurnStalledError(
+                        f"{self.engine_name} im lặng quá {int(idle_s)}s không phản hồi.",
+                        idle_seconds=idle_s,
+                    )
+                if (cur - last_hb_at) >= hb_interval and idle_s >= hb_interval:
+                    last_hb_at = cur
+                    tool_label = str(act.get("last_tool_title") or "").strip()
+                    hb_msg = (
+                        f"Đang chạy công cụ '{tool_label[:48]}' ({int(idle_s)}s)…"
+                        if in_tool and tool_label
+                        else (
+                            f"Đang chờ công cụ hoàn tất ({int(idle_s)}s)…"
+                            if in_tool
+                            else f"Đang chờ {self.engine_name} phản hồi ({int(idle_s)}s)…"
+                        )
+                    )
+                    await self._bus.publish(
+                        session_id,
+                        self.engine_id,
+                        "status",
+                        {
+                            "status": "running",
+                            "run_id": run_id,
+                            "heartbeat": True,
+                            "idle_seconds": int(idle_s),
+                            "message": hb_msg,
+                        },
+                    )
+            return await prompt_task
+        except asyncio.CancelledError:
+            if not prompt_task.done():
+                prompt_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await prompt_task
+            raise
 
     async def start_prompt(
         self,
@@ -966,18 +1100,46 @@ class AcpAdapterBase:
                 stop_reason = "end_turn"
                 usage: dict[str, Any] = {}
                 max_retries = max(0, int(self.max_empty_turn_retries))
+                max_stall_rec = max(0, int(self.max_stall_recoveries))
+                stall_recoveries = 0
                 recovered_missing_session = False
 
-                for attempt in range(max_retries + 1):
+                attempt = 0
+                while attempt <= max_retries:
                     try:
-                        res = await self._client.request(
-                            "session/prompt",
-                            {
-                                "sessionId": target_sid,
-                                "prompt": [{"type": "text", "text": current_prompt}],
-                            },
-                            timeout=0.0,
+                        res = await self._prompt_with_watchdog(
+                            session_id,
+                            target_sid,
+                            run_id,
+                            current_prompt,
                         )
+                    except _AcpTurnStalledError as stall_exc:
+                        if stall_recoveries < max_stall_rec:
+                            stall_recoveries += 1
+                            await self._bus.publish(
+                                session_id,
+                                self.engine_id,
+                                "status",
+                                {
+                                    "status": "running",
+                                    "run_id": run_id,
+                                    "message": (
+                                        f"⚠️ {self.engine_name} im lặng quá {int(stall_exc.idle_seconds)}s — "
+                                        f"đang tự động nối tiếp ({stall_recoveries}/{max_stall_rec})…"
+                                    ),
+                                },
+                            )
+                            orig_hint = " ".join((prompt or "").strip().split())[:220]
+                            anchor = f' (Yêu cầu gốc: "{orig_hint}")' if orig_hint else ""
+                            current_prompt = (
+                                f"Lượt trước bị chậm/treo kết nối không có phản hồi{anchor}. "
+                                "Hãy kiểm tra nhanh trạng thái hiện tại, hoàn tất nốt phần việc còn dở (nếu có) và trả lời ngắn gọn."
+                            )
+                            continue
+                        raise AcpError(
+                            f"{self.engine_name} bị treo quá {int(stall_exc.idle_seconds)}s không có phản hồi "
+                            "và đã tự hủy để tránh quay vòng vô hạn. Bạn có thể gửi lại hoặc đổi model nhanh hơn."
+                        ) from stall_exc
                     except AcpError as prompt_exc:
                         err_lower = str(prompt_exc).lower()
                         is_missing_session = any(
@@ -1006,13 +1168,11 @@ class AcpAdapterBase:
                                 model=model,
                                 reasoning_effort=reasoning_effort,
                             )
-                            res = await self._client.request(
-                                "session/prompt",
-                                {
-                                    "sessionId": target_sid,
-                                    "prompt": [{"type": "text", "text": current_prompt}],
-                                },
-                                timeout=0.0,
+                            res = await self._prompt_with_watchdog(
+                                session_id,
+                                target_sid,
+                                run_id,
+                                current_prompt,
                             )
                         else:
                             raise
@@ -1037,6 +1197,7 @@ class AcpAdapterBase:
                         break
                     if attempt >= min(max_retries, 1):
                         break
+                    attempt += 1
 
                     logger.warning(
                         "ACP %s session %s stopped without final report (stop_reason=%s, tools=%d, chars=%d, post_tool_chars=%d, thought=%d); auto-continuing (%d/%d)",
@@ -1174,6 +1335,7 @@ class AcpAdapterBase:
             finally:
                 self._user_cancelled_sessions.discard(session_id)
                 self._turn_metrics.pop(session_id, None)
+                self._turn_activity.pop(session_id, None)
                 self._active_tasks.pop(session_id, None)
 
         task = asyncio.create_task(_drive())
