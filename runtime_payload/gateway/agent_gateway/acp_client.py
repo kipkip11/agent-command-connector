@@ -571,6 +571,18 @@ class AcpAdapterBase:
             await self._bus.publish(session_id, self.engine_id, "status", {"title": title})
         elif kind == "usage_update":
             await self._bus.publish(session_id, self.engine_id, "usage", update)
+        elif kind == "autonomy_decision":
+            summary = str(update.get("summary") or update.get("kind") or "Đang xử lý tự chủ…").strip()
+            await self._bus.publish(
+                session_id,
+                self.engine_id,
+                "status",
+                {
+                    "status": "running",
+                    "message": summary,
+                    "autonomy_kind": str(update.get("kind") or ""),
+                },
+            )
 
     async def _on_permission_request(self, params: dict[str, Any]) -> dict[str, Any]:
         from .models import PendingApproval
