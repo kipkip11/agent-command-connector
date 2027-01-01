@@ -313,9 +313,9 @@ class RelayHubRegistry:
                     await asyncio.sleep(25.0)
                     if conn is None:
                         return
-                    if (time.monotonic() - last_spoke_activity) > 100.0:
+                    if (time.monotonic() - last_spoke_activity) > 160.0:
                         print(
-                            f"[relay] spoke '{machine_id}' heartbeat timeout (>100s); closing stale socket",
+                            f"[relay] spoke '{machine_id}' heartbeat timeout (>160s); closing stale socket",
                             flush=True,
                         )
                         with suppress(Exception):
@@ -611,7 +611,7 @@ class RelaySpokeClient:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=jittered)
             except asyncio.TimeoutError:
                 pass
-            delay = min(delay * 2.0, 15.0)
+            delay = min(delay * 1.5, 5.0)
 
     async def connect_once(self) -> None:
         ws_url = self.build_hub_ws_url()
@@ -625,8 +625,8 @@ class RelaySpokeClient:
                 ws_url,
                 additional_headers={"Authorization": f"Bearer {self.hub_token}"},
                 user_agent_header="AgentCommandSpoke/1.0",
-                ping_interval=25,
-                ping_timeout=45,
+                ping_interval=30,
+                ping_timeout=90,
                 max_size=40 * 1024 * 1024,
             ) as ws:
                 async def _send_json(payload: dict[str, Any]) -> None:
@@ -752,9 +752,9 @@ class RelaySpokeClient:
                 async def _spoke_heartbeat() -> None:
                     while not self._stop_event.is_set():
                         await asyncio.sleep(20.0)
-                        if (time.monotonic() - last_hub_activity) > 90.0:
+                        if (time.monotonic() - last_hub_activity) > 150.0:
                             logger.warning(
-                                "Relay Hub heartbeat timeout (>90s) on spoke '%s'; forcing reconnect",
+                                "Relay Hub heartbeat timeout (>150s) on spoke '%s'; forcing reconnect",
                                 self.machine_id,
                             )
                             with suppress(Exception):
