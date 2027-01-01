@@ -347,6 +347,24 @@ class StudioVault:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS vault_sync_items (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_user_id TEXT NOT NULL DEFAULT '__master__',
+                    item_kind TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(owner_user_id, item_kind, item_id)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_vault_sync_owner_seq ON vault_sync_items(owner_user_id, seq)"
+            )
             conn.commit()
             self._schema_ready = True
         return conn
@@ -1270,22 +1288,50 @@ class StudioVault:
         found = self._discover_plugin_dirs()
         if pid not in found:
             raise KeyError(f"Plugin '{pid}' không tồn tại.")
-        manifest = json.loads((found[pid] / "plugin.json").read_text(encoding="utf-8"))
+        pdir = found[pid]
+        manifest = json.loads((pdir / "plugin.json").read_text(encoding="utf-8"))
         if not manifest.get("enabled", True):
             raise RuntimeError(f"Plugin '{pid}' đang bị tắt.")
         tools = manifest.get("tools") or []
         spec = next((t for t in tools if t.get("name") == tool_name), None) or (tools[0] if tools else None)
         if not spec:
             raise KeyError(f"Plugin '{pid}' không có tool '{tool_name}'.")
-        if spec.get("kind", "command") != "command":
-            raise RuntimeError(f"Tool kind '{spec.get('kind')}' chưa hỗ trợ qua MCP runner.")
+        kind = str(spec.get("kind") or "command").strip().lower()
+        timeout_s = min(60, int(spec.get("timeout_secs") or 30))
+        if kind == "http":
+            url = str(spec.get("url") or spec.get("endpoint") or "").strip()
+            if not url:
+                raise RuntimeError(f"HTTP tool '{tool_name}' của plugin '{pid}' thiếu url.")
+            method = str(spec.get("method") or "POST").strip().upper()
+            headers = {"Content-Type": "application/json", "User-Agent": "HQStudioVault/1.0"}
+            if isinstance(spec.get("headers"), dict):
+                for hk, hv in spec["headers"].items():
+                    headers[str(hk)] = str(hv)
+            data_bytes: bytes | None = None
+            if method in ("GET", "HEAD"):
+                if args:
+                    sep = "&" if "?" in url else "?"
+                    url = f"{url}{sep}{urllib.parse.urlencode({k: str(v) for k, v in args.items()})}"
+            else:
+                data_bytes = json.dumps(args or {}, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return resp.read().decode("utf-8", errors="replace").strip() or f"HTTP {resp.status}"
+        if kind != "command":
+            raise RuntimeError(f"Tool kind '{kind}' chưa hỗ trợ qua MCP runner.")
         cmd = [str(spec.get("command") or "python3"), *[str(a) for a in (spec.get("args") or [])]]
+        env = dict(os.environ)
+        env["HQ_PLUGIN_ID"] = pid
+        env["HQ_PLUGIN_DIR"] = str(pdir)
+        env["HQ_PLUGIN_ARGS"] = json.dumps(args or {}, ensure_ascii=False)
         proc = subprocess.run(
             cmd,
             input=json.dumps(args or {}, ensure_ascii=False),
             capture_output=True,
             text=True,
-            timeout=min(60, int(spec.get("timeout_secs") or 30)),
+            cwd=str(pdir),
+            env=env,
+            timeout=timeout_s,
             check=False,
         )
         out = (proc.stdout or "").strip()
@@ -2649,3 +2695,417 @@ class StudioVault:
                 lines.append(f"- Skill `{s['slug']}`: {s['description']} → đọc `{s['path']}`")
         lines.append("- Hãy chủ động kiểm tra và áp dụng công cụ Kho phù hợp nhất ở trên để giải quyết đúng mục tiêu.")
         return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # 7. ACCOUNT-SCOPED VAULT SYNC (Skills, Plugins, Repos, Settings)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _sync_hash(payload: dict[str, Any], deleted: bool = False) -> str:
+        blob = json.dumps({"deleted": bool(deleted), "payload": payload}, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def record_sync_item(
+        self,
+        *,
+        owner_user_id: str = "__master__",
+        item_kind: str,
+        item_id: str,
+        payload: dict[str, Any],
+        deleted: bool = False,
+    ) -> bool:
+        uid = (owner_user_id or "__master__").strip() or "__master__"
+        kind = item_kind.strip().lower()
+        iid = item_id.strip()
+        if not kind or not iid:
+            return False
+        chash = self._sync_hash(payload, deleted=deleted)
+        now = _utc_now()
+        pjson = json.dumps(payload, ensure_ascii=False)
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "SELECT content_hash FROM vault_sync_items WHERE owner_user_id = ? AND item_kind = ? AND item_id = ?",
+                    (uid, kind, iid),
+                ).fetchone()
+                if cur is not None and str(cur["content_hash"]) == chash:
+                    return False
+                conn.execute(
+                    "DELETE FROM vault_sync_items WHERE owner_user_id = ? AND item_kind = ? AND item_id = ?",
+                    (uid, kind, iid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO vault_sync_items (
+                        owner_user_id, item_kind, item_id, payload_json, content_hash, deleted, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (uid, kind, iid, pjson, chash, 1 if deleted else 0, now),
+                )
+                conn.commit()
+                return True
+            finally:
+                conn.close()
+
+    def build_local_sync_snapshot(self, owner_user_id: str = "__master__") -> list[dict[str, Any]]:
+        """Collects local Vault skills, plugins, repo metadata, and settings as sync items."""
+        items: list[dict[str, Any]] = []
+        # 1. Vault-owned skills
+        if self.skills_dir.is_dir():
+            for sdir in sorted(self.skills_dir.iterdir(), key=lambda p: p.name.lower()):
+                md_path = sdir / "SKILL.md"
+                if not sdir.is_dir() or not md_path.is_file() or sdir.is_symlink():
+                    continue
+                slug = sdir.name
+                if slug.startswith("repo-"):
+                    continue
+                content = md_path.read_text(encoding="utf-8", errors="replace")
+                script_name = ""
+                script_content = ""
+                scripts_dir = sdir / "scripts"
+                if scripts_dir.is_dir():
+                    for sp in sorted(scripts_dir.iterdir()):
+                        if sp.is_file():
+                            script_name = sp.name
+                            script_content = sp.read_text(encoding="utf-8", errors="replace")
+                            break
+                bmap = self._get_bindings("skill", slug)
+                bindings = [a for a, (en, _) in bmap.items() if en] if bmap else list(ALL_CORE_AGENTS)
+                items.append({
+                    "item_kind": "skill",
+                    "item_id": slug,
+                    "payload": {
+                        "slug": slug,
+                        "content": content,
+                        "assigned_agents": bindings,
+                        "script_name": script_name,
+                        "script_content": script_content,
+                    },
+                    "deleted": False,
+                })
+
+        # 2. Vault-owned plugins
+        if self.plugins_dir.is_dir():
+            for pdir in sorted(self.plugins_dir.iterdir(), key=lambda p: p.name.lower()):
+                mf = pdir / "plugin.json"
+                if not pdir.is_dir() or not mf.is_file():
+                    continue
+                try:
+                    manifest = json.loads(mf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                pid = str(manifest.get("id") or pdir.name)
+                script_name = ""
+                script_content = ""
+                for child in sorted(pdir.iterdir()):
+                    if child.is_file() and child.name != "plugin.json":
+                        script_name = child.name
+                        script_content = child.read_text(encoding="utf-8", errors="replace")
+                        break
+                bmap = self._get_bindings("plugin", pid)
+                bindings = [a for a, (en, _) in bmap.items() if en] if bmap else list(ALL_CORE_AGENTS)
+                items.append({
+                    "item_kind": "plugin",
+                    "item_id": pid,
+                    "payload": {
+                        "id": pid,
+                        "name": manifest.get("name", pid),
+                        "description": manifest.get("description", ""),
+                        "tools": manifest.get("tools", []),
+                        "hooks": manifest.get("hooks", {}),
+                        "enabled": bool(manifest.get("enabled", True)),
+                        "derived_from_skill": manifest.get("derived_from_skill", ""),
+                        "assigned_agents": bindings,
+                        "script_name": script_name,
+                        "script_content": script_content,
+                        "export_harness": (pdir / "harness-bundle" / "package.json").is_file(),
+                    },
+                    "deleted": False,
+                })
+
+        # 3. Repos (metadata + URL + bindings)
+        for repo in self.list_repos():
+            slug = str(repo.get("slug") or "")
+            if not slug:
+                continue
+            items.append({
+                "item_kind": "repo",
+                "item_id": slug,
+                "payload": {
+                    "slug": slug,
+                    "url": str(repo.get("url") or ""),
+                    "category": str(repo.get("category") or "tools-cli"),
+                    "assigned_agents": repo.get("assigned_agents") or list(ALL_CORE_AGENTS),
+                },
+                "deleted": False,
+            })
+
+        # 4. Settings
+        items.append({
+            "item_kind": "settings",
+            "item_id": "vault_settings",
+            "payload": self.get_vault_settings(),
+            "deleted": False,
+        })
+        items.append({
+            "item_kind": "settings",
+            "item_id": "autoscan_config",
+            "payload": self.get_autoscan_config()["config"],
+            "deleted": False,
+        })
+        for it in items:
+            self.record_sync_item(
+                owner_user_id=owner_user_id,
+                item_kind=it["item_kind"],
+                item_id=it["item_id"],
+                payload=it["payload"],
+                deleted=it["deleted"],
+            )
+        return items
+
+    def pull_sync_delta(
+        self,
+        *,
+        owner_user_id: str = "__master__",
+        since_cursor: int = 0,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        uid = (owner_user_id or "__master__").strip() or "__master__"
+        cursor = max(0, int(since_cursor))
+        lim = max(1, min(1000, int(limit)))
+        if cursor == 0 and uid == "__master__":
+            self.build_local_sync_snapshot(owner_user_id=uid)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT seq, owner_user_id, item_kind, item_id, payload_json, content_hash, deleted, updated_at
+                    FROM vault_sync_items
+                    WHERE owner_user_id = ? AND seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (uid, cursor, lim + 1),
+                ).fetchall()
+            finally:
+                conn.close()
+
+        has_more = len(rows) > lim
+        rows = rows[:lim]
+        items: list[dict[str, Any]] = []
+        next_cursor = cursor
+        for r in rows:
+            seq = int(r["seq"])
+            if seq > next_cursor:
+                next_cursor = seq
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except Exception:
+                payload = {}
+            items.append({
+                "seq": seq,
+                "owner_user_id": str(r["owner_user_id"]),
+                "item_kind": str(r["item_kind"]),
+                "item_id": str(r["item_id"]),
+                "payload": payload,
+                "content_hash": str(r["content_hash"]),
+                "deleted": bool(r["deleted"]),
+                "updated_at": str(r["updated_at"]),
+            })
+        return {
+            "ok": True,
+            "owner_user_id": uid,
+            "items": items,
+            "since_cursor": cursor,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+        }
+
+    def push_sync_delta(
+        self,
+        *,
+        owner_user_id: str = "__master__",
+        items: list[dict[str, Any]],
+        apply_local: bool = True,
+        clone_repos: bool = False,
+    ) -> dict[str, Any]:
+        uid = (owner_user_id or "__master__").strip() or "__master__"
+        accepted = 0
+        duplicates = 0
+        errors: list[str] = []
+
+        for raw in items or []:
+            if not isinstance(raw, dict):
+                continue
+            kind = str(raw.get("item_kind") or "").strip().lower()
+            iid = str(raw.get("item_id") or "").strip()
+            payload = raw.get("payload") if isinstance(raw.get("payload"), dict) else {}
+            deleted = bool(raw.get("deleted", False))
+            if not kind or not iid:
+                continue
+
+            changed = self.record_sync_item(
+                owner_user_id=uid,
+                item_kind=kind,
+                item_id=iid,
+                payload=payload,
+                deleted=deleted,
+            )
+            if not changed:
+                duplicates += 1
+                continue
+
+            if apply_local:
+                try:
+                    if kind == "skill" and not deleted:
+                        self.save_skill(
+                            slug=str(payload.get("slug") or iid),
+                            content=str(payload.get("content") or ""),
+                            assigned_agents=payload.get("assigned_agents") if isinstance(payload.get("assigned_agents"), list) else None,
+                            script_name=str(payload.get("script_name") or ""),
+                            script_content=str(payload.get("script_content") or ""),
+                        )
+                    elif kind == "plugin" and not deleted:
+                        self.save_plugin(
+                            plugin_id=str(payload.get("id") or iid),
+                            name=str(payload.get("name") or iid),
+                            description=str(payload.get("description") or ""),
+                            tools=payload.get("tools") if isinstance(payload.get("tools"), list) else None,
+                            hooks=payload.get("hooks") if isinstance(payload.get("hooks"), dict) else None,
+                            enabled=bool(payload.get("enabled", True)),
+                            derived_from_skill=str(payload.get("derived_from_skill") or ""),
+                            script_name=str(payload.get("script_name") or ""),
+                            script_content=str(payload.get("script_content") or ""),
+                            assigned_agents=payload.get("assigned_agents") if isinstance(payload.get("assigned_agents"), list) else None,
+                            export_harness=bool(payload.get("export_harness", False)),
+                        )
+                    elif kind == "repo":
+                        if deleted:
+                            self.delete_repo(iid)
+                        elif clone_repos and payload.get("url"):
+                            existing = {r["slug"] for r in self.list_repos()}
+                            if iid not in existing:
+                                self.add_github_repo(
+                                    url=str(payload["url"]),
+                                    category=str(payload.get("category") or ""),
+                                    assigned_agents=payload.get("assigned_agents") if isinstance(payload.get("assigned_agents"), list) else None,
+                                )
+                            elif isinstance(payload.get("assigned_agents"), list):
+                                self.set_repo_agents(iid, payload["assigned_agents"])
+                    elif kind == "settings" and not deleted:
+                        if iid == "vault_settings" and "auto_compile_skills_to_plugins" in payload:
+                            self.set_vault_settings(
+                                auto_compile_skills_to_plugins=bool(payload["auto_compile_skills_to_plugins"]),
+                            )
+                        elif iid == "autoscan_config":
+                            self.save_autoscan_config(
+                                enabled=payload.get("enabled"),
+                                interval_hours=payload.get("interval_hours"),
+                                categories=payload.get("categories") if isinstance(payload.get("categories"), list) else None,
+                                min_stars=payload.get("min_stars"),
+                                max_size_mb=payload.get("max_size_mb"),
+                                max_new_per_scan=payload.get("max_new_per_scan"),
+                                max_total_repos=payload.get("max_total_repos"),
+                                assigned_agents=payload.get("assigned_agents") if isinstance(payload.get("assigned_agents"), list) else None,
+                            )
+                except Exception as exc:
+                    errors.append(f"{kind}:{iid}: {exc}")
+            accepted += 1
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS mx FROM vault_sync_items WHERE owner_user_id = ?",
+                    (uid,),
+                ).fetchone()
+                next_cursor = int(row["mx"]) if row else 0
+            finally:
+                conn.close()
+
+        return {
+            "ok": True,
+            "owner_user_id": uid,
+            "accepted": accepted,
+            "skipped_duplicate": duplicates,
+            "next_cursor": next_cursor,
+            "errors": errors,
+        }
+
+    def sync_with_hub_blocking(
+        self,
+        *,
+        hub_url: str,
+        hub_token: str,
+        limit: int = 200,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """Spoke helper: push local Vault manifest to Hub and pull account-scoped Vault items back."""
+        base = (hub_url or "").strip().rstrip("/")
+        if not base:
+            return {"ok": False, "error": "hub_url_empty"}
+        if base.startswith("ws://"):
+            base = "http://" + base[5:]
+        elif base.startswith("wss://"):
+            base = "https://" + base[6:]
+
+        headers = {"Content-Type": "application/json", "User-Agent": "AgentCommandSpoke/1.0"}
+        if hub_token.strip():
+            headers["Authorization"] = f"Bearer {hub_token.strip()}"
+
+        local_items = self.build_local_sync_snapshot()
+        pushed = 0
+        if local_items:
+            req_push = urllib.request.Request(
+                f"{base}/v1/vault/sync/push",
+                data=json.dumps({"items": local_items}, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req_push, timeout=timeout) as resp:
+                pdata = json.loads(resp.read().decode("utf-8"))
+                pushed = int(pdata.get("accepted") or 0)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT value FROM vault_settings WHERE key = 'vault_spoke_pulled_cursor'"
+                ).fetchone()
+                last_pulled = int(row["value"]) if row else 0
+            finally:
+                conn.close()
+
+        req_pull = urllib.request.Request(
+            f"{base}/v1/vault/sync/pull?since_cursor={last_pulled}&limit={int(limit)}",
+            headers=headers,
+            method="GET",
+        )
+        pulled = 0
+        with urllib.request.urlopen(req_pull, timeout=timeout) as resp:
+            pull_data = json.loads(resp.read().decode("utf-8"))
+            remote_items = pull_data.get("items") or []
+            if remote_items:
+                res_in = self.push_sync_delta(
+                    owner_user_id=str(pull_data.get("owner_user_id") or "__master__"),
+                    items=remote_items,
+                    apply_local=True,
+                    clone_repos=True,
+                )
+                pulled = int(res_in.get("accepted") or 0)
+            next_c = int(pull_data.get("next_cursor") or last_pulled)
+            with self._lock:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        "INSERT INTO vault_settings (key, value, updated_at) VALUES ('vault_spoke_pulled_cursor', ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        (str(next_c), _utc_now()),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        return {"ok": True, "pushed": pushed, "pulled": pulled}

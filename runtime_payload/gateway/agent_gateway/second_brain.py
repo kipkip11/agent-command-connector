@@ -498,10 +498,17 @@ class SecondBrainService:
                     body_norm TEXT NOT NULL DEFAULT '',
                     embedding_blob BLOB,
                     updated_at TEXT NOT NULL,
-                    seq INTEGER NOT NULL DEFAULT 0
+                    seq INTEGER NOT NULL DEFAULT 0,
+                    owner_user_id TEXT NOT NULL DEFAULT '__master__'
                 )
                 """
             )
+            try:
+                self._conn.execute(
+                    "ALTER TABLE notes ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT '__master__'"
+                )
+            except sqlite3.OperationalError:
+                pass
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sb_notes_kind ON notes(kind, updated_at DESC)"
             )
@@ -538,12 +545,22 @@ class SecondBrainService:
                     content_hash TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    seq INTEGER NOT NULL DEFAULT 0
+                    seq INTEGER NOT NULL DEFAULT 0,
+                    owner_user_id TEXT NOT NULL DEFAULT '__master__'
                 )
                 """
             )
+            try:
+                self._conn.execute(
+                    "ALTER TABLE sync_items ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT '__master__'"
+                )
+            except sqlite3.OperationalError:
+                pass
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sb_sync_seq ON sync_items(seq)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sb_sync_owner_seq ON sync_items(owner_user_id, seq)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sb_sync_machine ON sync_items(source_machine, source_type)"
@@ -751,14 +768,20 @@ class SecondBrainService:
         metadata: dict[str, Any] | None = None,
         created_at: str = "",
         updated_at: str = "",
+        owner_user_id: str = "__master__",
     ) -> tuple[bool, int]:
         """Idempotently store a redacted sync item. Returns (changed, redacted_count)."""
+        clean_owner = (owner_user_id or "__master__").strip() or "__master__"
         clean_machine = _slugify(source_machine or self._machine_id, fallback="local-host")
         clean_type = _slugify(source_type or "raw", fallback="raw", max_len=24)
         clean_sid = str(source_id or "").strip()
         if not clean_sid:
             clean_sid = _sha256_text(f"{clean_machine}:{clean_type}:{title}:{content}")[:16]
-        item_key = f"{clean_machine}:{clean_type}:{clean_sid}"
+        item_key = (
+            f"{clean_machine}:{clean_type}:{clean_sid}"
+            if clean_owner == "__master__"
+            else f"{clean_owner}:{clean_machine}:{clean_type}:{clean_sid}"
+        )
 
         red_title, n1 = redact_secrets(title or "")
         red_content, n2 = redact_secrets(content or "")
@@ -792,8 +815,8 @@ class SecondBrainService:
             INSERT OR REPLACE INTO sync_items(
                 item_key, source_machine, source_type, source_id, engine, project,
                 workspace_cwd, title, content, tags_json, metadata_json,
-                content_hash, created_at, updated_at, seq
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                content_hash, created_at, updated_at, seq, owner_user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 item_key,
@@ -811,6 +834,7 @@ class SecondBrainService:
                 created_at or now,
                 updated_at or now,
                 seq,
+                clean_owner,
             ),
         )
         return True, red_count
@@ -827,6 +851,7 @@ class SecondBrainService:
         tags: list[str] | None = None,
         source_id: str = "",
         enqueue_sync: bool = True,
+        owner_user_id: str = "__master__",
     ) -> dict[str, Any]:
         clean_title, n1 = redact_secrets((title or "").strip() or "Captured Note")
         clean_content, n2 = redact_secrets((content or "").strip())
@@ -880,6 +905,7 @@ class SecondBrainService:
                     content=clean_content,
                     tags=tag_list,
                     metadata={"rel_path": rel_path},
+                    owner_user_id=owner_user_id,
                 )
             self._resolve_all_links_locked()
             self._conn.commit()
@@ -907,6 +933,7 @@ class SecondBrainService:
         engine: str = "studio",
         machine_id: str = "",
         enqueue_sync: bool = True,
+        owner_user_id: str = "__master__",
     ) -> dict[str, Any]:
         target = (rel_path or "").strip()
         if target and not target.lower().endswith(".md"):
@@ -953,6 +980,7 @@ class SecondBrainService:
                     content=full_md,
                     tags=list(meta.get("tags") or []),
                     metadata={"rel_path": safe_rel},
+                    owner_user_id=owner_user_id,
                 )
             self._resolve_all_links_locked()
             self._conn.commit()
@@ -1561,8 +1589,15 @@ class SecondBrainService:
             lines.append("")
         (self.root_dir / "index.md").write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
-    def push_delta(self, payload: dict[str, Any], *, auto_compile: bool = True) -> dict[str, Any]:
+    def push_delta(
+        self,
+        payload: dict[str, Any],
+        *,
+        auto_compile: bool = True,
+        owner_user_id: str = "__master__",
+    ) -> dict[str, Any]:
         """Idempotently accept JSON delta items pushed from a spoke Gateway or client."""
+        clean_owner = (owner_user_id or "__master__").strip() or "__master__"
         raw_items = payload.get("items") or []
         if not isinstance(raw_items, list):
             raise ValueError("`items` phải là danh sách JSON.")
@@ -1597,6 +1632,7 @@ class SecondBrainService:
                         engine=engine,
                         machine_id=src_machine,
                         enqueue_sync=True,
+                        owner_user_id=clean_owner,
                     )
                     redacted_total += int(w_res.get("redacted_count") or 0)
                     accepted += 1
@@ -1617,6 +1653,7 @@ class SecondBrainService:
                         tags=tags,
                         source_id=src_id,
                         enqueue_sync=True,
+                        owner_user_id=clean_owner,
                     )
                     redacted_total += int(c_res.get("redacted_count") or 0)
                     if c_res.get("duplicate"):
@@ -1642,6 +1679,7 @@ class SecondBrainService:
                     metadata=meta,
                     created_at=str(item.get("created_at") or ""),
                     updated_at=str(item.get("updated_at") or ""),
+                    owner_user_id=clean_owner,
                 )
                 redacted_total += nred
                 if changed:
@@ -1687,12 +1725,16 @@ class SecondBrainService:
         since_cursor: int = 0,
         machine_id: str = "",
         exclude_machine: str = "",
+        owner_user_id: str = "",
         limit: int = 200,
     ) -> dict[str, Any]:
         lim = max(1, min(1000, int(limit)))
         cursor = max(0, int(since_cursor))
         clauses = ["seq > ?"]
         params: list[Any] = [cursor]
+        if owner_user_id.strip():
+            clauses.append("owner_user_id = ?")
+            params.append(owner_user_id.strip())
         if machine_id.strip():
             clauses.append("source_machine = ?")
             params.append(_slugify(machine_id, fallback="local-host"))

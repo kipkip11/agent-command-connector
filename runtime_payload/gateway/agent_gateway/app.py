@@ -128,7 +128,12 @@ class GatewayRuntime:
         self.antigravity = AntigravityAdapter(self.config, self.bus, memory_hub=self.memory_hub)
         self.hermes = HermesAdapter(self.config, self.bus, memory_hub=self.memory_hub)
         self.harness = HarnessAdapter(self.config, self.bus, memory_hub=self.memory_hub)
-        self.hq = HqAgentAdapter(self.config, self.bus, memory_hub=self.memory_hub)
+        self.hq = HqAgentAdapter(
+            self.config,
+            self.bus,
+            memory_hub=self.memory_hub,
+            studio_vault=self.studio_vault,
+        )
         self.supervisor = HeadlessAgentSupervisor(self)
         self.push_notifier = HubPushNotifier(self.config.state_dir)
         self.hub_poller = HubBackgroundPoller(self.push_notifier)
@@ -536,6 +541,12 @@ class GatewayRuntime:
                     try:
                         if self.studio_vault.is_auto_compile_enabled():
                             await asyncio.to_thread(self.studio_vault.sync_auto_compile_skills)
+                        if self.config.relay_hub_url:
+                            await asyncio.to_thread(
+                                self.studio_vault.sync_with_hub_blocking,
+                                hub_url=self.config.relay_hub_url,
+                                hub_token=self.config.relay_hub_token or self.config.api_token,
+                            )
                         due = await asyncio.to_thread(self.studio_vault.is_autoscan_due)
                         if due:
                             res = await asyncio.to_thread(self.studio_vault.run_auto_scan, mode="scheduled")
@@ -563,36 +574,41 @@ class GatewayRuntime:
                         else:
                             await asyncio.to_thread(self.second_brain.compile_wiki, ingest_local_memory=True)
                         # Account-scoped GitHub Second Brain auto-sync (if enabled)
-                        gh_cfg = self._load_auto_github_brain_config()
-                        if gh_cfg and gh_cfg.get("auto_sync") and gh_cfg.get("repo"):
-                            await asyncio.to_thread(
-                                self.second_brain.sync_github,
-                                repo=str(gh_cfg["repo"]),
-                                branch=str(gh_cfg.get("branch") or "main"),
-                                token=str(gh_cfg.get("token") or ""),
-                                mode="sync",
-                                actor="auto-sync",
-                            )
+                        for gh_cfg in self._load_auto_github_brain_configs():
+                            if gh_cfg.get("auto_sync") and gh_cfg.get("repo"):
+                                await asyncio.to_thread(
+                                    self.second_brain.sync_github,
+                                    repo=str(gh_cfg["repo"]),
+                                    branch=str(gh_cfg.get("branch") or "main"),
+                                    token=str(gh_cfg.get("token") or ""),
+                                    mode="sync",
+                                    actor=str(gh_cfg.get("actor") or "auto-sync"),
+                                )
                     except Exception:
                         pass
                     await asyncio.sleep(300.0)
 
             self._second_brain_task = asyncio.create_task(_second_brain_loop())
 
-    def _load_auto_github_brain_config(self) -> dict[str, Any] | None:
+    def _load_auto_github_brain_configs(self) -> list[dict[str, Any]]:
+        configs: list[dict[str, Any]] = []
         local_file = self.config.state_dir / "second_brain_github.json"
         if local_file.is_file():
             try:
                 data = json.loads(local_file.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and data.get("auto_sync") and data.get("repo"):
-                    return data
+                    configs.append({**data, "actor": "auto-sync"})
             except Exception:
                 pass
         for u in self.auth_store.list_users():
             cfg = self.auth_store.get_second_brain_github_config(str(u["user_id"]), include_token=True)
             if cfg.get("auto_sync") and cfg.get("repo"):
-                return cfg
-        return None
+                configs.append({**cfg, "actor": f"auto-sync:{u['username']}"})
+        return configs
+
+    def _load_auto_github_brain_config(self) -> dict[str, Any] | None:
+        configs = self._load_auto_github_brain_configs()
+        return configs[0] if configs else None
 
     def adapter_for(self, engine: EngineId) -> Any:
         if engine == "antigravity":
@@ -855,6 +871,11 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                     target_uid = str((item.get("data") or {}).get("user_id") or "")
                     if is_master or principal is None or target_uid != principal.user_id:
                         continue
+                elif ev_type == "vault.updated":
+                    target_uid = str((item.get("data") or {}).get("user_id") or "")
+                    if target_uid and target_uid != "__master__" and not is_master:
+                        if principal is None or (not principal.is_admin and target_uid != principal.user_id):
+                            continue
                 elif (
                     not is_master
                     and principal is not None
@@ -1038,11 +1059,16 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         candidate = _extract_bearer(authorization, token)
         principal = _resolve_principal(candidate)
         if principal is not None:
-            return {"kind": principal.kind, "machine_id": ""}
+            owner_uid = principal.user_id if principal.kind == "user" else "__master__"
+            return {"kind": principal.kind, "machine_id": "", "owner_user_id": owner_uid}
         if candidate:
             enrolled = rt.auth_store.resolve_device_token(candidate)
             if enrolled is not None:
-                return {"kind": "device", "machine_id": str(enrolled.get("machine_id") or "")}
+                return {
+                    "kind": "device",
+                    "machine_id": str(enrolled.get("machine_id") or ""),
+                    "owner_user_id": str(enrolled.get("owner_user_id") or "__master__"),
+                }
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing Bearer token",
@@ -2748,10 +2774,27 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="Bạn không có quyền đổi tên máy này.")
         rt.auth_store.update_device_name(cleaned_id, req.name)
         updated = rt.relay_hub.set_machine_alias(cleaned_id, req.name)
+        machines = _list_machines_for_principal(principal)
+        if principal.kind == "user":
+            try:
+                sync = rt.auth_store.update_sync_profile(
+                    principal.user_id,
+                    {"host_aliases": {cleaned_id: req.name.strip()}},
+                )
+                rt.broadcast_global(
+                    "sync.updated",
+                    {
+                        "user_id": principal.user_id,
+                        "sync_profile": sync,
+                        "machines": machines,
+                    },
+                )
+            except AuthError:
+                pass
         return {
             "ok": True,
             "machine": updated,
-            "machines": _list_machines_for_principal(principal),
+            "machines": machines,
         }
 
     @app.delete("/v1/relay/machines/{machine_id}")
@@ -4099,6 +4142,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                 rt.second_brain.push_delta,
                 body,
                 auto_compile=bool(body.get("auto_compile", True)),
+                owner_user_id=str(sync_caller.get("owner_user_id") or "__master__"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4109,13 +4153,14 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         machine_id: str = Query(default=""),
         exclude_machine: str = Query(default=""),
         limit: int = Query(default=200, ge=1, le=1000),
-        _sync_caller: dict[str, Any] = Depends(require_sync_auth),
+        sync_caller: dict[str, Any] = Depends(require_sync_auth),
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             rt.second_brain.pull_delta,
             since_cursor=since_cursor,
             machine_id=machine_id,
             exclude_machine=exclude_machine,
+            owner_user_id=str(sync_caller.get("owner_user_id") or "__master__"),
             limit=limit,
         )
 
@@ -4408,6 +4453,41 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             rt.studio_vault.sync_auto_compile_skills,
             force=bool(body.get("force", False)),
         )
+
+    @app.get("/v1/vault/sync/pull")
+    async def vault_sync_pull(
+        since_cursor: int = Query(default=0, ge=0),
+        limit: int = Query(default=200, ge=1, le=1000),
+        sync_caller: dict[str, Any] = Depends(require_sync_auth),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            rt.studio_vault.pull_sync_delta,
+            owner_user_id=str(sync_caller.get("owner_user_id") or "__master__"),
+            since_cursor=since_cursor,
+            limit=limit,
+        )
+
+    @app.post("/v1/vault/sync/push")
+    async def vault_sync_push(
+        payload: dict[str, Any],
+        sync_caller: dict[str, Any] = Depends(require_sync_auth),
+    ) -> dict[str, Any]:
+        body = payload or {}
+        items = body.get("items") if isinstance(body.get("items"), list) else []
+        owner_uid = str(sync_caller.get("owner_user_id") or "__master__")
+        res = await asyncio.to_thread(
+            rt.studio_vault.push_sync_delta,
+            owner_user_id=owner_uid,
+            items=items,
+            apply_local=bool(body.get("apply_local", True)),
+            clone_repos=bool(body.get("clone_repos", False)),
+        )
+        if res.get("accepted", 0) > 0:
+            rt.broadcast_global(
+                "vault.updated",
+                {"user_id": owner_uid, "accepted": res["accepted"]},
+            )
+        return res
 
     @app.post("/v1/vault/sync-mcp", dependencies=[Depends(require_auth)])
     async def vault_sync_mcp_all() -> dict[str, Any]:

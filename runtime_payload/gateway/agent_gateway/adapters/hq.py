@@ -192,7 +192,13 @@ class HqAgentAdapter(AcpAdapterBase):
     engine_name = "HQ Agent"
     engine_subtitle = "Rust Native ACP · Custom API & MCP"
 
-    def __init__(self, config: GatewayConfig, bus: Any, memory_hub: Any | None = None) -> None:
+    def __init__(
+        self,
+        config: GatewayConfig,
+        bus: Any,
+        memory_hub: Any | None = None,
+        studio_vault: Any | None = None,
+    ) -> None:
         env_overrides = {
             "AGENT_COMMAND_STATE_DIR": str(config.state_dir),
             "HQ_AGENT_CONFIG": str(config.state_dir / "hq_agent.json"),
@@ -209,6 +215,7 @@ class HqAgentAdapter(AcpAdapterBase):
         self._config = config
         self._config_path = config.state_dir / "hq_agent.json"
         self._db_path = config.state_dir / "hq_agent.db"
+        self._studio_vault = studio_vault
 
     def _load_raw_config_sync(self) -> dict[str, Any]:
         if self._config_path.is_file():
@@ -898,9 +905,21 @@ class HqAgentAdapter(AcpAdapterBase):
         model: str | None = None,
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
+        effective_prompt = prompt
+        if self._studio_vault is not None and prompt.strip():
+            try:
+                hint = await asyncio.to_thread(
+                    self._studio_vault.build_capability_prompt_hint,
+                    prompt,
+                    agent_id="hq",
+                )
+                if hint:
+                    effective_prompt = f"{hint}\n\n{prompt}"
+            except Exception:
+                pass
         run_id = await super().start_prompt(
             session_id,
-            prompt,
+            effective_prompt,
             cwd=cwd,
             model=model,
             reasoning_effort=reasoning_effort,
@@ -999,6 +1018,7 @@ class HqAgentAdapter(AcpAdapterBase):
         home = Path.home()
         roots: list[tuple[Path, str, bool]] = [
             (self._skills_dir, "hq", True),
+            (self._config.state_dir / "studio_vault" / "skills", "vault", False),
             (home / ".agents" / "skills", "agents", False),
             (self._config.hermes_home / "skills", "hermes", False),
         ]
@@ -1045,26 +1065,37 @@ class HqAgentAdapter(AcpAdapterBase):
                         "editable": editable,
                     }
                 )
-        rank = {"hq": 0, "agents": 1, "hermes": 2}
+        rank = {"hq": 0, "vault": 1, "agents": 2, "hermes": 3}
         items.sort(key=lambda x: (rank.get(x["source"], 9), x["name"].lower()))
         return items
 
     def _list_plugins_sync(self) -> list[dict[str, Any]]:
-        if not self._plugins_dir.is_dir():
-            return []
+        roots: list[tuple[Path, str]] = [
+            (self._plugins_dir, "hq"),
+            (self._config.state_dir / "studio_vault" / "plugins", "vault"),
+        ]
         out: list[dict[str, Any]] = []
-        for child in sorted(self._plugins_dir.iterdir(), key=lambda p: p.name.lower()):
-            mf = child / "plugin.json"
-            if not child.is_dir() or not mf.is_file():
+        seen_ids: set[str] = set()
+        for root, source in roots:
+            if not root.is_dir():
                 continue
-            try:
-                data = json.loads(mf.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(data, dict):
-                    data.setdefault("id", child.name)
-                    data["dir"] = str(child)
-                    out.append(data)
-            except Exception:
-                continue
+            for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                mf = child / "plugin.json"
+                if not child.is_dir() or not mf.is_file():
+                    continue
+                try:
+                    data = json.loads(mf.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(data, dict):
+                        pid = str(data.get("id") or child.name).strip()
+                        if not pid or pid in seen_ids:
+                            continue
+                        seen_ids.add(pid)
+                        data.setdefault("id", pid)
+                        data.setdefault("source", source)
+                        data["dir"] = str(child)
+                        out.append(data)
+                except Exception:
+                    continue
         return out
 
     def _read_db_memories_and_schedules_sync(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1130,10 +1161,11 @@ class HqAgentAdapter(AcpAdapterBase):
             "skills_total": len(skills),
             "skills_counts": {
                 "hq": sum(1 for s in skills if s["source"] == "hq"),
+                "vault": sum(1 for s in skills if s["source"] == "vault"),
                 "agents": sum(1 for s in skills if s["source"] == "agents"),
                 "hermes": sum(1 for s in skills if s["source"] == "hermes"),
             },
-            "skills": skills[:150],
+            "skills": skills,
             "plugins": plugins,
             "soul_md": soul_md,
             "memories": memories,
