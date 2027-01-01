@@ -59,6 +59,7 @@ from .models import (
 )
 from .session_store import SessionStore
 from .memory_hub import MemoryHub, is_quota_exhausted_error
+from .second_brain import SecondBrainService
 from .telemetry import TelemetryTracker
 from .browser_bridge import CdpBrowserBridge
 from .studio_vault import StudioVault, REPO_CATEGORIES
@@ -93,6 +94,12 @@ class GatewayRuntime:
         self.flow_tracker = FlowTracker(on_emit=lambda ev: self.broadcast_global("flow.activity", ev))
         self.memory_hub = MemoryHub(
             self.store,
+            on_flow_event=lambda p: self.flow_tracker.emit(**p),
+        )
+        self.second_brain = SecondBrainService(
+            self.config.state_dir,
+            memory_hub=self.memory_hub,
+            machine_id=self.config.relay_machine_id or socket.gethostname(),
             on_flow_event=lambda p: self.flow_tracker.emit(**p),
         )
         self.telemetry = TelemetryTracker(self.config.state_dir / "telemetry.db")
@@ -149,6 +156,7 @@ class GatewayRuntime:
         self._global_subs: set[asyncio.Queue[dict[str, Any]]] = set()
         self._watch_task: asyncio.Task[None] | None = None
         self._autoscan_task: asyncio.Task[None] | None = None
+        self._second_brain_task: asyncio.Task[None] | None = None
         self._recovery_task: asyncio.Task[None] | None = None
         self._last_disk_sig: tuple[int, ...] = ()
         self.bus.add_listener(self._on_bus_event)
@@ -512,6 +520,13 @@ class GatewayRuntime:
                         hermes_home=self.config.hermes_home,
                         dsh_home=self.config.dsh_home,
                     )
+                    await asyncio.to_thread(
+                        self.second_brain.sync_mcp_to_all_agents,
+                        gateway_port=self.config.port,
+                        api_token=self.config.api_token,
+                        hermes_home=self.config.hermes_home,
+                        dsh_home=self.config.dsh_home,
+                    )
                     if self.studio_vault.is_auto_compile_enabled():
                         await asyncio.to_thread(self.studio_vault.sync_auto_compile_skills)
                 except Exception:
@@ -533,6 +548,25 @@ class GatewayRuntime:
                         pass
 
             self._autoscan_task = asyncio.create_task(_autoscan_loop())
+
+        if self._second_brain_task is None or self._second_brain_task.done():
+            async def _second_brain_loop() -> None:
+                await asyncio.sleep(15.0)
+                while True:
+                    try:
+                        if self.config.relay_hub_url:
+                            await asyncio.to_thread(
+                                self.second_brain.sync_with_hub_blocking,
+                                hub_url=self.config.relay_hub_url,
+                                hub_token=self.config.relay_hub_token or self.config.api_token,
+                            )
+                        else:
+                            await asyncio.to_thread(self.second_brain.compile_wiki, ingest_local_memory=True)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(300.0)
+
+            self._second_brain_task = asyncio.create_task(_second_brain_loop())
 
     def adapter_for(self, engine: EngineId) -> Any:
         if engine == "antigravity":
@@ -676,6 +710,11 @@ class GatewayRuntime:
             with suppress(asyncio.CancelledError):
                 await self._watch_task
             self._watch_task = None
+        if self._second_brain_task is not None:
+            self._second_brain_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._second_brain_task
+            self._second_brain_task = None
         await asyncio.gather(
             self.supervisor.shutdown(),
             self.antigravity.shutdown(),
@@ -690,6 +729,8 @@ class GatewayRuntime:
         )
         self.store.close()
         self.auth_store.close()
+        with suppress(Exception):
+            self.second_brain.close()
         self.fleet_store.close()
 
 
@@ -962,6 +1003,24 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                 detail="Invalid or missing Bearer token",
             )
         return principal
+
+    def require_sync_auth(
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Allow master/admin/user sessions OR enrolled relay spoke device tokens."""
+        candidate = _extract_bearer(authorization, token)
+        principal = _resolve_principal(candidate)
+        if principal is not None:
+            return {"kind": principal.kind, "machine_id": ""}
+        if candidate:
+            enrolled = rt.auth_store.resolve_device_token(candidate)
+            if enrolled is not None:
+                return {"kind": "device", "machine_id": str(enrolled.get("machine_id") or "")}
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing Bearer token",
+        )
 
     def require_admin(
         principal: AuthPrincipal = Depends(require_auth),
@@ -3810,6 +3869,153 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     @app.post("/v1/mcp/memory", dependencies=[Depends(require_auth)])
     async def memory_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:
         return await asyncio.to_thread(rt.memory_hub.handle_mcp_rpc, payload)
+
+    # --- Central Second Brain (Obsidian Wiki + Cross-Agent & Multi-Device Sync) ---
+
+    @app.post("/v1/mcp/second-brain", dependencies=[Depends(require_auth)])
+    async def second_brain_mcp_rpc(payload: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.second_brain.handle_mcp_rpc, payload)
+
+    @app.get("/v1/second-brain/status", dependencies=[Depends(require_auth)])
+    async def second_brain_status() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.second_brain.get_status)
+
+    @app.get("/v1/second-brain/search", dependencies=[Depends(require_auth)])
+    async def second_brain_search(
+        q: str = Query(default=""),
+        scope: str = Query(default=""),
+        limit: int = Query(default=12, ge=1, le=50),
+    ) -> dict[str, Any]:
+        results = await asyncio.to_thread(rt.second_brain.search, q, limit=limit, scope=scope)
+        return {"ok": True, "query": q, "scope": scope, "results": results}
+
+    @app.get("/v1/second-brain/notes", dependencies=[Depends(require_auth)])
+    async def second_brain_list_notes(
+        kind: str = Query(default=""),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        notes = await asyncio.to_thread(rt.second_brain.list_notes, kind=kind, limit=limit)
+        return {"ok": True, "notes": notes}
+
+    @app.get("/v1/second-brain/notes/{note_path:path}", dependencies=[Depends(require_auth)])
+    async def second_brain_read_note(note_path: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(rt.second_brain.read_note, note_path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/v1/second-brain/notes", dependencies=[Depends(require_auth)])
+    async def second_brain_write_note(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                rt.second_brain.write_note,
+                str(payload.get("path") or ""),
+                str(payload.get("content") or ""),
+                title=str(payload.get("title") or ""),
+                tags=payload.get("tags") if isinstance(payload.get("tags"), list) else None,
+                project=str(payload.get("project") or ""),
+                engine=str(payload.get("engine") or "studio"),
+                machine_id=str(payload.get("machine_id") or ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/second-brain/raw", dependencies=[Depends(require_auth)])
+    async def second_brain_capture_raw(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                rt.second_brain.capture_raw,
+                str(payload.get("title") or ""),
+                str(payload.get("content") or ""),
+                machine_id=str(payload.get("machine_id") or ""),
+                engine=str(payload.get("engine") or "studio"),
+                project=str(payload.get("project") or ""),
+                workspace_cwd=str(payload.get("workspace_cwd") or ""),
+                tags=payload.get("tags") if isinstance(payload.get("tags"), list) else None,
+                source_id=str(payload.get("source_id") or ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/second-brain/graph", dependencies=[Depends(require_auth)])
+    async def second_brain_graph(limit_nodes: int = Query(default=200, ge=10, le=1000)) -> dict[str, Any]:
+        return await asyncio.to_thread(rt.second_brain.get_graph, limit_nodes=limit_nodes)
+
+    @app.post("/v1/second-brain/compile", dependencies=[Depends(require_auth)])
+    async def second_brain_compile(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        ingest_local = bool(body.get("ingest_local_memory", True))
+        return await asyncio.to_thread(rt.second_brain.compile_wiki, ingest_local_memory=ingest_local)
+
+    @app.post("/v1/second-brain/lint", dependencies=[Depends(require_auth)])
+    async def second_brain_lint() -> dict[str, Any]:
+        return await asyncio.to_thread(rt.second_brain.lint)
+
+    @app.post("/v1/second-brain/sync/push")
+    async def second_brain_sync_push(
+        payload: dict[str, Any],
+        sync_caller: dict[str, Any] = Depends(require_sync_auth),
+    ) -> dict[str, Any]:
+        try:
+            body = dict(payload or {})
+            bound_mid = str(sync_caller.get("machine_id") or "").strip()
+            if bound_mid:
+                body["machine_id"] = bound_mid
+                fixed_items = []
+                for it in (body.get("items") or []):
+                    if isinstance(it, dict):
+                        ni = dict(it)
+                        ni["source_machine"] = bound_mid
+                        fixed_items.append(ni)
+                body["items"] = fixed_items
+            return await asyncio.to_thread(
+                rt.second_brain.push_delta,
+                body,
+                auto_compile=bool(body.get("auto_compile", True)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/second-brain/sync/pull")
+    async def second_brain_sync_pull(
+        since_cursor: int = Query(default=0, ge=0),
+        machine_id: str = Query(default=""),
+        exclude_machine: str = Query(default=""),
+        limit: int = Query(default=200, ge=1, le=1000),
+        _sync_caller: dict[str, Any] = Depends(require_sync_auth),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            rt.second_brain.pull_delta,
+            since_cursor=since_cursor,
+            machine_id=machine_id,
+            exclude_machine=exclude_machine,
+            limit=limit,
+        )
+
+    @app.post("/v1/second-brain/sync-now", dependencies=[Depends(require_auth)])
+    async def second_brain_sync_now() -> dict[str, Any]:
+        if rt.config.relay_hub_url:
+            try:
+                return await asyncio.to_thread(
+                    rt.second_brain.sync_with_hub_blocking,
+                    hub_url=rt.config.relay_hub_url,
+                    hub_token=rt.config.relay_hub_token or rt.config.api_token,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Đồng bộ lên Hub thất bại: {exc}") from exc
+        return await asyncio.to_thread(rt.second_brain.compile_wiki, ingest_local_memory=True)
+
+    @app.post("/v1/second-brain/sync-mcp", dependencies=[Depends(require_auth)])
+    async def second_brain_sync_mcp() -> dict[str, Any]:
+        return await asyncio.to_thread(
+            rt.second_brain.sync_mcp_to_all_agents,
+            gateway_port=rt.config.port,
+            api_token=rt.config.api_token,
+            hermes_home=rt.config.hermes_home,
+            dsh_home=rt.config.dsh_home,
+        )
 
     # --- Token & Speed Telemetry APIs ---
 
