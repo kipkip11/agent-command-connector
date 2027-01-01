@@ -71,6 +71,24 @@ def _summarize_tool_preview(raw_input: Any, max_len: int = 180) -> str:
     return ""
 
 
+def _summarize_tool_output(update: dict[str, Any], max_len: int = 360) -> tuple[str, str]:
+    """Extract compact (output_preview, error_line) from ACP tool_call_update payloads."""
+    err_line = str(update.get("error") or "").strip()
+    raw_out = update.get("outputPreview")
+    if raw_out is None:
+        raw_out = update.get("rawOutput")
+    if isinstance(raw_out, dict):
+        raw_out = raw_out.get("output") or raw_out.get("text") or raw_out.get("error") or ""
+    elif isinstance(raw_out, list):
+        raw_out = extract_acp_text_blocks(raw_out)
+    out_text = " ".join(str(raw_out or "").strip().split())
+    if len(out_text) > max_len:
+        out_text = out_text[:max_len] + "…"
+    if len(err_line) > 220:
+        err_line = err_line[:220] + "…"
+    return out_text, err_line
+
+
 def is_acp_auth_or_connection_error(exc: BaseException) -> bool:
     msg = str(exc).lower()
     if any(tok in msg for tok in _AUTH_ERR_TOKENS):
@@ -558,6 +576,15 @@ class AcpAdapterBase:
             }
             if preview:
                 payload["preview"] = preview
+            out_preview, err_line = _summarize_tool_output(update)
+            if out_preview:
+                payload["output_preview"] = out_preview
+            if err_line:
+                payload["error"] = err_line
+            if update.get("exitCode") is not None:
+                payload["exit_code"] = update.get("exitCode")
+            if update.get("durationMs") is not None:
+                payload["duration_ms"] = update.get("durationMs")
             await self._bus.publish(
                 session_id,
                 self.engine_id,
@@ -573,15 +600,20 @@ class AcpAdapterBase:
             await self._bus.publish(session_id, self.engine_id, "usage", update)
         elif kind == "autonomy_decision":
             summary = str(update.get("summary") or update.get("kind") or "Đang xử lý tự chủ…").strip()
+            status_payload: dict[str, Any] = {
+                "status": "running",
+                "message": summary,
+                "autonomy_kind": str(update.get("kind") or ""),
+            }
+            if update.get("step") is not None:
+                status_payload["step"] = update.get("step")
+            if update.get("maxSteps") is not None:
+                status_payload["max_steps"] = update.get("maxSteps")
             await self._bus.publish(
                 session_id,
                 self.engine_id,
                 "status",
-                {
-                    "status": "running",
-                    "message": summary,
-                    "autonomy_kind": str(update.get("kind") or ""),
-                },
+                status_payload,
             )
 
     async def _on_permission_request(self, params: dict[str, Any]) -> dict[str, Any]:
