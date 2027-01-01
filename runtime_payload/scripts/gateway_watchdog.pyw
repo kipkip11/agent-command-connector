@@ -204,7 +204,11 @@ def _fetch_latest_gateway_update(env_map: dict[str, str]) -> dict[str, Any] | No
         return None
     req = urllib.request.Request(
         f"{hub_url}/v1/updates/latest",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "AgentCommandWatchdog/2.0",
+        },
     )
     with urllib.request.urlopen(req, timeout=12.0) as resp:
         if resp.status != 200:
@@ -255,7 +259,10 @@ def _download_and_stage_update(
 
     req = urllib.request.Request(
         f"{hub_url}{dl_path}",
-        headers={"Authorization": f"Bearer {token}"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "AgentCommandWatchdog/2.0",
+        },
     )
     with urllib.request.urlopen(req, timeout=90.0) as resp, zip_file.open("wb") as out:
         shutil.copyfileobj(resp, out)
