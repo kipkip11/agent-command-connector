@@ -143,6 +143,13 @@ else
   echo "⚠️ systemctl not found; start manually with: $VENV_DIR/bin/python -u $WATCHDOG_DST"
 fi
 
+# Best-effort Ubuntu desktop GUI automation dependencies for HQ Agent desktop_control
+if command -v apt-get >/dev/null 2>&1; then
+  echo "Checking Ubuntu GUI automation packages (xdotool, wmctrl, clipboard, screenshot)..."
+  sudo apt-get update -qq && sudo apt-get install -y -qq xdotool wmctrl xclip wl-clipboard scrot grim \
+    || echo "⚠️ Optional GUI automation packages skipped (non-fatal on headless/non-sudo hosts)"
+fi
+
 # Best-effort Freefall Voice + Screen MCP runtime setup (isolated venv, non-blocking)
 if [ -f "$SCRIPTS_DIR/setup_freefall.py" ]; then
   echo "Setting up Freefall MCP runtime (Ubuntu/Linux)..."

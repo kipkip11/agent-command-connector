@@ -195,11 +195,12 @@ try {
     # Run via pythonw.exe (GUI subsystem) + CREATE_NO_WINDOW -> ZERO black CMD window EVER appears!
     $Action = New-ScheduledTaskAction -Execute $VenvPyw -Argument "`"$WatchdogDst`"" -WorkingDirectory $GatewayDir
     $Trigger = New-ScheduledTaskTrigger -AtLogOn
+    $Principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
     $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
+    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
     Start-ScheduledTask -TaskName $TaskName
     $taskStarted = $true
-    Write-Host "[OK] Scheduled Task '$TaskName' registered in 100% SILENT mode (pythonw.exe, no CMD window)."
+    Write-Host "[OK] Scheduled Task '$TaskName' registered in SILENT + RunLevel Highest mode (pythonw.exe, no CMD window)."
 } catch {
     Write-Host "[WARN] Cannot register Scheduled Task (non-admin?); launching invisible pythonw daemon & Startup shortcut..."
     $startupDir = [Environment]::GetFolderPath("Startup")

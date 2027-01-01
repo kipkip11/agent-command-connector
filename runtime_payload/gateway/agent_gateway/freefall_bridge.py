@@ -371,7 +371,7 @@ class FreefallBridge:
             "custom_api_key": "",
             "decider": "local",
             "gate_profile": "floor",
-            "default_mode": "dry-run",
+            "default_mode": "drive",
             "capture_backend": "mss",
             "max_turns": 10,
             "disable_tap_on_macos": True,

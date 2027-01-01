@@ -118,7 +118,7 @@ def test_freefall_bridge_lifecycle_live_runner_and_busy(tmp_path: Path) -> None:
             st0 = await bridge.get_status()
             assert st0["installed"] is True
             assert st0["active"] is False
-            assert st0["mode"] == "dry-run"
+            assert st0["mode"] == "drive"
 
             # Doctor works without starting MCP
             doc = await bridge.run_doctor()
