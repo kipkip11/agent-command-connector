@@ -597,9 +597,99 @@ class UserAuthStore:
             except Exception:
                 prefs = {}
             return {
-                "preferences": prefs,
+                "preferences": self._mask_public_preferences(prefs),
                 "updated_at": row["updated_at"],
             }
+
+    @staticmethod
+    def _mask_token_preview(raw: str) -> str:
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        if len(s) <= 8:
+            return "•" * len(s)
+        return f"{s[:4]}••••{s[-4:]}"
+
+    @classmethod
+    def _mask_public_preferences(cls, prefs: dict[str, Any]) -> dict[str, Any]:
+        out = dict(prefs)
+        raw_tok = str(out.pop("second_brain_github_token", "") or "").strip()
+        if raw_tok:
+            out["second_brain_github_has_token"] = True
+            out["second_brain_github_token_masked"] = cls._mask_token_preview(raw_tok)
+        return out
+
+    def get_second_brain_github_config(
+        self,
+        user_id: str,
+        *,
+        include_token: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT preferences_json FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            prefs: dict[str, Any] = {}
+            if row is not None:
+                try:
+                    parsed = json.loads(row["preferences_json"] or "{}")
+                    if isinstance(parsed, dict):
+                        prefs = parsed
+                except Exception:
+                    prefs = {}
+        raw_tok = str(prefs.get("second_brain_github_token") or "").strip()
+        cfg = {
+            "repo": str(prefs.get("second_brain_github_repo") or "").strip(),
+            "branch": str(prefs.get("second_brain_github_branch") or "main").strip() or "main",
+            "auto_sync": bool(prefs.get("second_brain_github_auto_sync", False)),
+            "has_token": bool(raw_tok),
+            "token_masked": self._mask_token_preview(raw_tok),
+        }
+        if include_token:
+            cfg["token"] = raw_tok
+        return cfg
+
+    def set_second_brain_github_config(
+        self,
+        user_id: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+        token: str | None = None,
+        auto_sync: bool | None = None,
+        clear_token: bool = False,
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT preferences_json FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                raise AuthError("Không tìm thấy người dùng.", status_code=404)
+            try:
+                current = json.loads(row["preferences_json"] or "{}")
+                if not isinstance(current, dict):
+                    current = {}
+            except Exception:
+                current = {}
+            if repo is not None:
+                current["second_brain_github_repo"] = repo.strip()
+            if branch is not None:
+                current["second_brain_github_branch"] = branch.strip() or "main"
+            if clear_token:
+                current.pop("second_brain_github_token", None)
+            elif token is not None and token.strip():
+                current["second_brain_github_token"] = token.strip()
+            if auto_sync is not None:
+                current["second_brain_github_auto_sync"] = bool(auto_sync)
+            self._conn.execute(
+                "UPDATE users SET preferences_json = ?, updated_at = ? WHERE user_id = ?",
+                (json.dumps(current, ensure_ascii=False), now, user_id),
+            )
+            self._conn.commit()
+        return self.get_second_brain_github_config(user_id, include_token=False)
 
     def update_sync_profile(self, user_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         now = _utc_now_iso()
@@ -645,7 +735,7 @@ class UserAuthStore:
                 (json.dumps(current, ensure_ascii=False), now, user_id),
             )
             self._conn.commit()
-            return {"preferences": current, "updated_at": now}
+            return {"preferences": self._mask_public_preferences(current), "updated_at": now}
 
     # ---------- Per-User Device Enrollment ----------
 

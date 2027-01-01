@@ -562,11 +562,37 @@ class GatewayRuntime:
                             )
                         else:
                             await asyncio.to_thread(self.second_brain.compile_wiki, ingest_local_memory=True)
+                        # Account-scoped GitHub Second Brain auto-sync (if enabled)
+                        gh_cfg = self._load_auto_github_brain_config()
+                        if gh_cfg and gh_cfg.get("auto_sync") and gh_cfg.get("repo"):
+                            await asyncio.to_thread(
+                                self.second_brain.sync_github,
+                                repo=str(gh_cfg["repo"]),
+                                branch=str(gh_cfg.get("branch") or "main"),
+                                token=str(gh_cfg.get("token") or ""),
+                                mode="sync",
+                                actor="auto-sync",
+                            )
                     except Exception:
                         pass
                     await asyncio.sleep(300.0)
 
             self._second_brain_task = asyncio.create_task(_second_brain_loop())
+
+    def _load_auto_github_brain_config(self) -> dict[str, Any] | None:
+        local_file = self.config.state_dir / "second_brain_github.json"
+        if local_file.is_file():
+            try:
+                data = json.loads(local_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("auto_sync") and data.get("repo"):
+                    return data
+            except Exception:
+                pass
+        for u in self.auth_store.list_users():
+            cfg = self.auth_store.get_second_brain_github_config(str(u["user_id"]), include_token=True)
+            if cfg.get("auto_sync") and cfg.get("repo"):
+                return cfg
+        return None
 
     def adapter_for(self, engine: EngineId) -> Any:
         if engine == "antigravity":
@@ -3952,6 +3978,105 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     @app.post("/v1/second-brain/lint", dependencies=[Depends(require_auth)])
     async def second_brain_lint() -> dict[str, Any]:
         return await asyncio.to_thread(rt.second_brain.lint)
+
+    def _local_sb_github_path() -> Path:
+        return rt.config.state_dir / "second_brain_github.json"
+
+    def _read_sb_github_cfg(principal: AuthPrincipal, *, include_token: bool = False) -> dict[str, Any]:
+        if principal.kind == "user":
+            return rt.auth_store.get_second_brain_github_config(
+                principal.user_id,
+                include_token=include_token,
+            )
+        p = _local_sb_github_path()
+        raw: dict[str, Any] = {}
+        if p.is_file():
+            try:
+                parsed = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    raw = parsed
+            except Exception:
+                raw = {}
+        tok = str(raw.get("token") or "").strip()
+        out = {
+            "repo": str(raw.get("repo") or "").strip(),
+            "branch": str(raw.get("branch") or "main").strip() or "main",
+            "auto_sync": bool(raw.get("auto_sync", False)),
+            "has_token": bool(tok),
+            "token_masked": rt.auth_store._mask_token_preview(tok),
+        }
+        if include_token:
+            out["token"] = tok
+        return out
+
+    @app.get("/v1/second-brain/github/status")
+    async def second_brain_github_status(principal: AuthPrincipal = Depends(require_auth)) -> dict[str, Any]:
+        cfg = _read_sb_github_cfg(principal, include_token=False)
+        git_st = await asyncio.to_thread(rt.second_brain.get_github_status)
+        return {"ok": True, "config": cfg, "status": git_st}
+
+    @app.put("/v1/second-brain/github/config")
+    async def second_brain_github_config(
+        payload: dict[str, Any],
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        body = payload or {}
+        repo = str(body["repo"]).strip() if "repo" in body and body["repo"] is not None else None
+        branch = str(body["branch"]).strip() if "branch" in body and body["branch"] is not None else None
+        token = str(body["token"]).strip() if "token" in body and body["token"] is not None else None
+        clear_token = bool(body.get("clear_token", False))
+        auto_sync = bool(body["auto_sync"]) if "auto_sync" in body else None
+        if principal.kind == "user":
+            cfg = rt.auth_store.set_second_brain_github_config(
+                principal.user_id,
+                repo=repo,
+                branch=branch,
+                token=token,
+                auto_sync=auto_sync,
+                clear_token=clear_token,
+            )
+        else:
+            cur = _read_sb_github_cfg(principal, include_token=True)
+            new_tok = "" if clear_token else (token if (token is not None and token) else cur.get("token", ""))
+            doc = {
+                "repo": repo if repo is not None else cur.get("repo", ""),
+                "branch": (branch or "main") if branch is not None else cur.get("branch", "main"),
+                "token": new_tok,
+                "auto_sync": auto_sync if auto_sync is not None else cur.get("auto_sync", False),
+            }
+            p = _local_sb_github_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            with contextlib.suppress(OSError):
+                os.chmod(p, 0o600)
+            cfg = _read_sb_github_cfg(principal, include_token=False)
+        git_st = await asyncio.to_thread(rt.second_brain.get_github_status)
+        return {"ok": True, "config": cfg, "status": git_st}
+
+    @app.post("/v1/second-brain/github/sync")
+    async def second_brain_github_sync(
+        payload: dict[str, Any] | None = None,
+        principal: AuthPrincipal = Depends(require_auth),
+    ) -> dict[str, Any]:
+        body = payload or {}
+        cfg = _read_sb_github_cfg(principal, include_token=True)
+        repo = str(body.get("repo") or cfg.get("repo") or "").strip()
+        branch = str(body.get("branch") or cfg.get("branch") or "main").strip() or "main"
+        token = str(body.get("token") or cfg.get("token") or "").strip()
+        mode = str(body.get("mode") or "sync").strip().lower()
+        try:
+            res = await asyncio.to_thread(
+                rt.second_brain.sync_github,
+                repo=repo,
+                branch=branch,
+                token=token,
+                mode=mode,
+                actor=principal.username,
+            )
+            git_st = await asyncio.to_thread(rt.second_brain.get_github_status)
+            return {"ok": True, "result": res, "status": git_st}
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/v1/second-brain/sync/push")
     async def second_brain_sync_push(

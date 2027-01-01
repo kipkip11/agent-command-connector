@@ -5,9 +5,13 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import struct
+import subprocess
+import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -2169,3 +2173,263 @@ class SecondBrainService:
             results["harness"] = {"ok": False, "error": str(exc)}
 
         return {"ok": True, "endpoint": url, "results": results}
+
+    # ---------- Account-Scoped GitHub Second Brain Sync ----------
+
+    @staticmethod
+    def _normalize_github_repo(raw: str) -> str:
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        if s.startswith(("https://", "http://", "ssh://", "git@", "file://")):
+            return s
+        p = Path(s).expanduser()
+        if p.exists():
+            return str(p.resolve())
+        if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", s):
+            return f"https://github.com/{s}.git"
+        return s
+
+    def _ensure_github_gitignore(self) -> None:
+        gi = self.root_dir / ".gitignore"
+        required = [
+            "second_brain.db",
+            "second_brain.db-shm",
+            "second_brain.db-wal",
+            "*.db",
+            "*.db-*",
+            ".git_askpass*",
+            ".DS_Store",
+        ]
+        existing = gi.read_text(encoding="utf-8", errors="ignore").splitlines() if gi.is_file() else []
+        existing_set = {line.strip() for line in existing}
+        added = [item for item in required if item not in existing_set]
+        if added or not gi.is_file():
+            merged = list(existing) + added
+            gi.write_text("\n".join(merged).rstrip() + "\n", encoding="utf-8")
+
+    def _run_git_cmd(
+        self,
+        args: list[str],
+        *,
+        token: str = "",
+        timeout: float = 45.0,
+    ) -> subprocess.CompletedProcess[str]:
+        git_bin = shutil.which("git")
+        if not git_bin:
+            raise RuntimeError("Không tìm thấy lệnh `git` trên máy này.")
+
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        askpass_path: Path | None = None
+        try:
+            clean_tok = (token or "").strip()
+            if clean_tok:
+                suffix = ".cmd" if sys.platform == "win32" else ".sh"
+                fd, tmp_name = tempfile.mkstemp(prefix="hq_sb_askpass_", suffix=suffix)
+                os.close(fd)
+                askpass_path = Path(tmp_name)
+                if sys.platform == "win32":
+                    askpass_path.write_text(
+                        "@echo off\r\n"
+                        "echo %* | findstr /I \"Username\" >nul && (echo x-access-token) || (echo %HQ_SB_GIT_TOKEN%)\r\n",
+                        encoding="utf-8",
+                    )
+                else:
+                    askpass_path.write_text(
+                        "#!/bin/sh\n"
+                        "case \"$1\" in\n"
+                        "  *Username*|*username*) echo 'x-access-token' ;;\n"
+                        "  *) printf '%s\\n' \"$HQ_SB_GIT_TOKEN\" ;;\n"
+                        "esac\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(askpass_path, 0o700)
+                env["GIT_ASKPASS"] = str(askpass_path)
+                env["HQ_SB_GIT_TOKEN"] = clean_tok
+
+            kwargs: dict[str, Any] = {
+                "cwd": str(self.root_dir),
+                "env": env,
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": timeout,
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = 0x08000000
+            return subprocess.run([git_bin, *args], **kwargs)
+        finally:
+            if askpass_path is not None:
+                try:
+                    askpass_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def reindex_from_disk(self) -> int:
+        """Scan all Markdown files in `wiki/` and `raw/` and refresh the local SQLite FTS5 index."""
+        indexed = 0
+        with self._lock:
+            for root_dir in (self.wiki_dir, self.raw_dir):
+                if not root_dir.is_dir():
+                    continue
+                for md_file in sorted(root_dir.rglob("*.md")):
+                    if not md_file.is_file():
+                        continue
+                    rel = md_file.relative_to(self.root_dir).as_posix()
+                    if self._index_file_locked(rel, md_file, bump_seq=False):
+                        indexed += 1
+            for top_name in ("SCHEMA.md", "index.md", "log.md"):
+                top_file = self.root_dir / top_name
+                if top_file.is_file():
+                    self._index_file_locked(top_name, top_file, bump_seq=False)
+            self._conn.commit()
+        return indexed
+
+    def get_github_status(self) -> dict[str, Any]:
+        git_bin = shutil.which("git")
+        git_dir = self.root_dir / ".git"
+        remote_url = ""
+        branch = ""
+        dirty_count = 0
+        if git_bin and git_dir.is_dir():
+            r_url = self._run_git_cmd(["remote", "get-url", "origin"])
+            if r_url.returncode == 0:
+                remote_url = r_url.stdout.strip()
+            r_br = self._run_git_cmd(["rev-parse", "--abbrev-ref", "HEAD"])
+            if r_br.returncode == 0:
+                branch = r_br.stdout.strip()
+            r_st = self._run_git_cmd(["status", "--porcelain"])
+            if r_st.returncode == 0:
+                dirty_count = len([ln for ln in r_st.stdout.splitlines() if ln.strip()])
+        return {
+            "git_available": bool(git_bin),
+            "initialized": git_dir.is_dir(),
+            "remote_url": remote_url,
+            "branch": branch,
+            "dirty_files": dirty_count,
+            "last_sync_at": self._get_meta("last_github_sync_at", ""),
+            "last_sync_status": self._get_meta("last_github_sync_status", ""),
+            "last_sync_error": self._get_meta("last_github_sync_error", ""),
+        }
+
+    def sync_github(
+        self,
+        *,
+        repo: str,
+        branch: str = "main",
+        token: str = "",
+        mode: str = "sync",
+        actor: str = "system",
+    ) -> dict[str, Any]:
+        """Synchronize the account's Second Brain Markdown vault with a shared GitHub repository."""
+        remote_url = self._normalize_github_repo(repo)
+        if not remote_url:
+            raise ValueError("Chưa cấu hình GitHub repository cho Second Brain.")
+        clean_branch = (branch or "main").strip() or "main"
+        clean_mode = (mode or "sync").strip().lower()
+        if clean_mode not in ("sync", "push", "pull"):
+            raise ValueError("Chế độ đồng bộ phải là 'sync', 'push' hoặc 'pull'.")
+
+        self._ensure_github_gitignore()
+        if clean_mode in ("sync", "push"):
+            self.compile_wiki(ingest_local_memory=True)
+
+        if not (self.root_dir / ".git").is_dir():
+            init_res = self._run_git_cmd(["init", "-b", clean_branch])
+            if init_res.returncode != 0:
+                init_fb = self._run_git_cmd(["init"])
+                if init_fb.returncode != 0:
+                    raise RuntimeError(init_fb.stderr.strip() or "Không thể khởi tạo git cho Second Brain.")
+                self._run_git_cmd(["checkout", "-B", clean_branch])
+
+        self._run_git_cmd(["config", "user.name", f"HQ AI Studio ({self._machine_id})"])
+        self._run_git_cmd(["config", "user.email", "second-brain@hq-ai-studio.local"])
+
+        cur_remote = self._run_git_cmd(["remote", "get-url", "origin"])
+        if cur_remote.returncode != 0:
+            self._run_git_cmd(["remote", "add", "origin", remote_url])
+        elif cur_remote.stdout.strip() != remote_url:
+            self._run_git_cmd(["remote", "set-url", "origin", remote_url])
+
+        cur_head = self._run_git_cmd(["rev-parse", "--abbrev-ref", "HEAD"])
+        if cur_head.returncode == 0 and cur_head.stdout.strip() != clean_branch:
+            self._run_git_cmd(["checkout", "-B", clean_branch])
+
+        pulled = False
+        pushed = False
+        reindexed = 0
+
+        try:
+            if clean_mode in ("sync", "pull"):
+                fetch_res = self._run_git_cmd(["fetch", "origin", clean_branch], token=token, timeout=60.0)
+                remote_exists = (
+                    fetch_res.returncode == 0
+                    and self._run_git_cmd(["rev-parse", "--verify", f"origin/{clean_branch}"]).returncode == 0
+                )
+                if remote_exists:
+                    # Commit any local vault changes cleanly before rebasing/merging
+                    self._run_git_cmd(["add", "-A"])
+                    st_pre = self._run_git_cmd(["status", "--porcelain"])
+                    if st_pre.returncode == 0 and st_pre.stdout.strip():
+                        self._run_git_cmd(
+                            ["commit", "-m", f"second-brain: local snapshot ({self._machine_id})"]
+                        )
+                    pull_res = self._run_git_cmd(
+                        ["pull", "--rebase", "--autostash", "origin", clean_branch],
+                        token=token,
+                        timeout=60.0,
+                    )
+                    if pull_res.returncode != 0:
+                        self._run_git_cmd(["rebase", "--abort"])
+                        merge_res = self._run_git_cmd(
+                            ["merge", "--no-edit", "--allow-unrelated-histories", "-X", "theirs", f"origin/{clean_branch}"]
+                        )
+                        if merge_res.returncode != 0:
+                            raise RuntimeError(
+                                redact_secrets(pull_res.stderr.strip() or merge_res.stderr.strip() or "Lỗi pull từ GitHub")[0]
+                            )
+                    pulled = True
+                    reindexed = self.reindex_from_disk()
+                    self.compile_wiki(ingest_local_memory=False)
+
+            if clean_mode in ("sync", "push"):
+                self._run_git_cmd(["add", "-A"])
+                st = self._run_git_cmd(["status", "--porcelain"])
+                if st.returncode == 0 and st.stdout.strip():
+                    msg = f"second-brain: sync from {self._machine_id} ({actor or 'user'})"
+                    c_res = self._run_git_cmd(["commit", "-m", msg])
+                    if c_res.returncode != 0:
+                        raise RuntimeError(redact_secrets(c_res.stderr.strip() or c_res.stdout.strip())[0])
+                has_commits = self._run_git_cmd(["rev-parse", "--verify", "HEAD"]).returncode == 0
+                if has_commits:
+                    p_res = self._run_git_cmd(
+                        ["push", "-u", "origin", clean_branch],
+                        token=token,
+                        timeout=60.0,
+                    )
+                    if p_res.returncode != 0:
+                        raise RuntimeError(redact_secrets(p_res.stderr.strip() or p_res.stdout.strip())[0])
+                    pushed = True
+
+            now = _utc_now()
+            self._set_meta("last_github_sync_at", now)
+            self._set_meta("last_github_sync_status", "ok")
+            self._set_meta("last_github_sync_error", "")
+            return {
+                "ok": True,
+                "mode": clean_mode,
+                "repo": remote_url,
+                "branch": clean_branch,
+                "pulled": pulled,
+                "pushed": pushed,
+                "reindexed": reindexed,
+                "synced_at": now,
+            }
+        except Exception as exc:
+            err = redact_secrets(str(exc))[0][:400]
+            self._set_meta("last_github_sync_at", _utc_now())
+            self._set_meta("last_github_sync_status", "error")
+            self._set_meta("last_github_sync_error", err)
+            raise RuntimeError(err) from exc
