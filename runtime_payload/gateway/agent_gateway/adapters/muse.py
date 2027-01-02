@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -39,6 +40,31 @@ def _read_switch_google_from_hq_config(state_dir: Path) -> tuple[str, str]:
         if ("toke.hoangquoc.click" in url or ":1909" in url) and key:
             return url, key
     return "", ""
+
+
+def _read_switch_google_virtual_key() -> str:
+    """Reads an active virtual key from local Switch Google SQLite if available."""
+    db_path = Path.home() / ".switch-google" / "switch_google.sqlite"
+    if not db_path.is_file():
+        return ""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute("SELECT key FROM virtual_keys LIMIT 1").fetchone()
+            return str(row[0] or "").strip() if row else ""
+        finally:
+            conn.close()
+    except Exception:
+        return ""
+
+
+def _normalize_muse_model(model: str | None, fallback: str = "muse_web::default") -> str:
+    m = (model or "").strip()
+    if m.startswith("muse_web::"):
+        return m
+    if "spark" in m.lower():
+        return "muse_web::spark"
+    return fallback if fallback.startswith("muse_web::") else "muse_web::default"
 
 
 class MuseAdapter(AcpAdapterBase):
@@ -92,8 +118,9 @@ class MuseAdapter(AcpAdapterBase):
         env_url = os.environ.get("MUSE_BASE_URL", "").strip().rstrip("/")
         env_key = os.environ.get("MUSE_API_KEY", "").strip()
         hq_url, hq_key = _read_switch_google_from_hq_config(self._config.state_dir)
+        local_vk = _read_switch_google_virtual_key()
 
-        api_key = env_key or hq_key
+        api_key = env_key or hq_key or local_vk
         candidates: list[str] = []
         for u in (env_url, DEFAULT_SWITCH_GOOGLE_LOCAL, hq_url, DEFAULT_SWITCH_GOOGLE_REMOTE):
             norm = (u or "").strip().rstrip("/")
@@ -237,9 +264,8 @@ class MuseAdapter(AcpAdapterBase):
             )
 
         sid = f"muse-{uuid4().hex[:12]}"
-        chosen_model = (model or "").strip() or (
-            self._cached_models[0].id if self._cached_models else "muse_web::default"
-        )
+        default_id = self._cached_models[0].id if self._cached_models else "muse_web::default"
+        chosen_model = _normalize_muse_model(model, fallback=default_id)
         session_meta = {
             "session_id": sid,
             "engine": "muse",
@@ -310,7 +336,7 @@ class MuseAdapter(AcpAdapterBase):
             session_id,
             {"session_id": session_id, "engine": "muse", "cwd": cwd or "", "messages": []},
         )
-        chosen_model = (model or "").strip() or str(sess.get("model") or "muse_web::default")
+        chosen_model = _normalize_muse_model(model or str(sess.get("model") or ""))
         sess["model"] = chosen_model
         messages = self._build_chat_messages(session_id, prompt)
 
