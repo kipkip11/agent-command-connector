@@ -135,7 +135,7 @@ class GatewayRuntime:
             memory_hub=self.memory_hub,
             studio_vault=self.studio_vault,
         )
-        self.muse = MuseAdapter(self.config, self.bus, memory_hub=self.memory_hub)
+        self.muse = MuseAdapter(self.config, self.bus, memory_hub=self.memory_hub, store=self.store)
         self.supervisor = HeadlessAgentSupervisor(self)
         self.push_notifier = HubPushNotifier(self.config.state_dir)
         self.hub_poller = HubBackgroundPoller(self.push_notifier)

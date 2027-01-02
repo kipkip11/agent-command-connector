@@ -417,7 +417,12 @@ class HeadlessAgentSupervisor:
 
             if eng == "muse":
                 if not self._config.muse_cmd:
-                    self._last_errors[eng] = "Chưa tìm thấy Muse AI CLI (muse / muse-acp) trên máy này."
+                    if await self._rt.muse._probe_switch_google(force=True):
+                        self._last_errors[eng] = ""
+                        self._last_started_at[eng] = _now_iso()
+                        self._record_event(eng, f"Muse AI sẵn sàng qua Switch Google ({self._rt.muse.http_base_url}).")
+                        return await self.get_engine_status(eng)
+                    self._last_errors[eng] = "Chưa kết nối được Switch Google (muse_web::*) hoặc Muse CLI."
                     return await self.get_engine_status(eng)
                 if self._rt.muse._client.is_running:
                     self._last_errors[eng] = ""
@@ -655,20 +660,31 @@ class HeadlessAgentSupervisor:
             }
 
         if eng == "muse":
-            installed = bool(self._config.muse_cmd)
-            running = bool(getattr(self._rt.muse, "_client", None) and self._rt.muse._client.is_running)
-            proc = getattr(self._rt.muse._client, "_proc", None) if hasattr(self._rt.muse, "_client") else None
-            pid = getattr(proc, "pid", None) if (running and proc is not None) else None
-            mode = "managed_headless" if running else ("not_installed" if not installed else "stopped")
-            cmd_str = " ".join(self._config.muse_cmd)
-            details = "Đang chạy ngầm Muse AI ACP" if running else (
-                "Chưa cài Muse AI CLI (muse / muse-acp) trên máy này" if not installed else (
-                    self._last_errors[eng] or "Sẵn sàng khởi chạy ngầm"
+            if self._config.muse_cmd:
+                installed = True
+                running = bool(getattr(self._rt.muse, "_client", None) and self._rt.muse._client.is_running)
+                proc = getattr(self._rt.muse._client, "_proc", None) if hasattr(self._rt.muse, "_client") else None
+                pid = getattr(proc, "pid", None) if (running and proc is not None) else None
+                mode = "managed_headless" if running else "stopped"
+                cmd_str = " ".join(self._config.muse_cmd)
+                details = "Đang chạy ngầm Muse AI ACP" if running else (self._last_errors[eng] or "Sẵn sàng khởi chạy ngầm")
+                name = "Muse AI (ACP)"
+            else:
+                http_ok = bool(getattr(self._rt.muse, "http_available", False))
+                installed = http_ok
+                running = http_ok
+                pid = None
+                mode = "switch_google_http" if http_ok else "not_installed"
+                cmd_str = getattr(self._rt.muse, "http_base_url", "") or ""
+                details = (
+                    f"Đang kết nối Muse AI qua Switch Google ({cmd_str})"
+                    if http_ok
+                    else (self._last_errors[eng] or "Chưa kết nối được Switch Google (muse_web::*) hoặc Muse CLI")
                 )
-            )
+                name = "Muse AI (Switch Google)"
             return {
                 "id": "muse",
-                "name": "Muse AI (ACP)",
+                "name": name,
                 "installed": installed,
                 "running": running,
                 "mode": mode,
