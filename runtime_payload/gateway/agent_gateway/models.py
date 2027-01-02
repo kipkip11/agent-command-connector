@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-EngineId = Literal["antigravity", "hermes", "harness", "hq"]
+EngineId = Literal["antigravity", "hermes", "harness", "hq", "muse"]
 
 
 def utc_now_iso() -> str:

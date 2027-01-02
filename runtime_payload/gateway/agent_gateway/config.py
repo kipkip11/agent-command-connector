@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import sys
@@ -508,6 +509,44 @@ def _default_workspace_roots() -> list[Path]:
     return [home.resolve()]
 
 
+def _find_muse_cmd(explicit_bin: str = "", explicit_cmd: str = "") -> list[str]:
+    """Auto-discovers Muse AI CLI / ACP command."""
+    cmd_str = explicit_cmd.strip() or os.environ.get("MUSE_ACP_CMD", "").strip()
+    if cmd_str:
+        try:
+            parts = shlex.split(cmd_str)
+            if parts:
+                return parts
+        except ValueError:
+            pass
+
+    bin_str = explicit_bin.strip() or os.environ.get("MUSE_BIN", "").strip()
+    if bin_str:
+        p = Path(bin_str).expanduser()
+        if p.is_file():
+            return [str(p)] if p.name.endswith("-acp") else [str(p), "acp"]
+        resolved = shutil.which(bin_str)
+        if resolved:
+            return [resolved] if Path(resolved).name.endswith("-acp") else [resolved, "acp"]
+
+    for candidate in ("muse-acp", "muse-ai", "museai", "muse"):
+        resolved = shutil.which(candidate)
+        if resolved:
+            return [resolved] if candidate == "muse-acp" else [resolved, "acp"]
+
+    home = Path.home()
+    for p in (
+        home / ".local" / "bin" / "muse-acp",
+        home / ".local" / "bin" / "muse",
+        home / ".muse" / "bin" / "muse",
+        Path("/opt/homebrew/bin/muse"),
+        Path("/usr/local/bin/muse"),
+    ):
+        if p.is_file():
+            return [str(p)] if p.name == "muse-acp" else [str(p), "acp"]
+    return []
+
+
 @dataclass
 class GatewayConfig:
     host: str = "127.0.0.1"
@@ -525,6 +564,7 @@ class GatewayConfig:
     hermes_acp_cmd: list[str] = field(default_factory=list)
     hermes_acp_env: dict[str, str] = field(default_factory=dict)
     hq_agent_cmd: list[str] = field(default_factory=list)
+    muse_cmd: list[str] = field(default_factory=list)
     public_tunnel_url: str = ""
     relay_hub_url: str = ""
     relay_hub_token: str = ""
@@ -584,6 +624,7 @@ class GatewayConfig:
         harness_cmd = _find_harness_cmd(pick("HARNESS_BIN", ""), pick("HARNESS_ENTRY", ""))
         hermes_acp_cmd, hermes_acp_env = _find_hermes_acp_cmd_and_env(pick("HERMES_ACP_BIN", ""), hermes_home=hermes_home)
         hq_agent_cmd = _find_hq_agent_cmd(pick("HQ_AGENT_BIN", ""), state_dir=state_dir)
+        muse_cmd = _find_muse_cmd(pick("MUSE_BIN", ""), pick("MUSE_ACP_CMD", ""))
         api_token = ensure_gateway_token(state_dir)
         relay_hub_url = pick("RELAY_HUB_URL", "").rstrip("/")
         relay_hub_token = pick("RELAY_HUB_TOKEN", api_token)
@@ -618,6 +659,7 @@ class GatewayConfig:
             hermes_acp_cmd=hermes_acp_cmd,
             hermes_acp_env=hermes_acp_env,
             hq_agent_cmd=hq_agent_cmd,
+            muse_cmd=muse_cmd,
             public_tunnel_url=pick("PUBLIC_TUNNEL_URL", "").rstrip("/"),
             relay_hub_url=relay_hub_url,
             relay_hub_token=relay_hub_token,

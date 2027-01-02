@@ -17,13 +17,13 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from .config import GatewayConfig, _find_agy_binary, _find_harness_cmd, _find_hq_agent_cmd
+from .config import GatewayConfig, _find_agy_binary, _find_harness_cmd, _find_hq_agent_cmd, _find_muse_cmd
 
 logger = logging.getLogger("agent_gateway.supervisor")
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
-EngineKey = str  # "antigravity" | "hermes" | "harness" | "hq"
-VALID_ENGINES: tuple[str, ...] = ("antigravity", "hermes", "harness", "hq")
+EngineKey = str  # "antigravity" | "hermes" | "harness" | "hq" | "muse"
+VALID_ENGINES: tuple[str, ...] = ("antigravity", "hermes", "harness", "hq", "muse")
 
 
 def _now_iso() -> str:
@@ -120,12 +120,14 @@ class HeadlessAgentSupervisor:
             "hermes": True,
             "harness": True,
             "hq": True,
+            "muse": True,
         }
         self._overrides: dict[str, str] = {
             "agy_bin": "",
             "hermes_bin": "",
             "harness_entry": "",
             "hq_agent_bin": "",
+            "muse_bin": "",
         }
         self._manually_stopped: set[str] = set()
         self._restart_timestamps: dict[str, deque[float]] = {
@@ -212,6 +214,13 @@ class HeadlessAgentSupervisor:
                 self._config.hq_agent_cmd = resolved_hq
                 if hasattr(self._rt, "hq") and hasattr(self._rt.hq, "_client"):
                     self._rt.hq._client.reconfigure(command=resolved_hq)
+
+        if self._overrides.get("muse_bin"):
+            resolved_muse = _find_muse_cmd(self._overrides["muse_bin"], "")
+            if resolved_muse:
+                self._config.muse_cmd = resolved_muse
+                if hasattr(self._rt, "muse") and hasattr(self._rt.muse, "_client"):
+                    self._rt.muse._client.reconfigure(command=resolved_muse)
 
         self._hermes_bin = find_hermes_binary(
             self._overrides.get("hermes_bin", "") or os.environ.get("HERMES_BIN", ""),
@@ -406,6 +415,25 @@ class HeadlessAgentSupervisor:
                     self._record_event(eng, f"Không thể khởi chạy ngầm HQ Agent: {exc}")
                 return await self.get_engine_status(eng)
 
+            if eng == "muse":
+                if not self._config.muse_cmd:
+                    self._last_errors[eng] = "Chưa tìm thấy Muse AI CLI (muse / muse-acp) trên máy này."
+                    return await self.get_engine_status(eng)
+                if self._rt.muse._client.is_running:
+                    self._last_errors[eng] = ""
+                    return await self.get_engine_status(eng)
+                self._record_restart(eng)
+                self._record_event(eng, f"Khởi chạy ngầm Muse AI ACP ({' '.join(self._config.muse_cmd)})...")
+                try:
+                    await self._rt.muse._client.ensure_started()
+                    self._last_errors[eng] = ""
+                    self._last_started_at[eng] = _now_iso()
+                    self._record_event(eng, "Muse AI ACP đã sẵn sàng chạy ngầm.")
+                except Exception as exc:
+                    self._last_errors[eng] = str(exc)[:240]
+                    self._record_event(eng, f"Không thể khởi chạy ngầm Muse AI: {exc}")
+                return await self.get_engine_status(eng)
+
             # Hermes Agent headless (prefer existing HTTP 8642, otherwise headless ACP or HTTP gateway)
             if await self._probe_hermes_http():
                 self._last_errors[eng] = ""
@@ -501,6 +529,9 @@ class HeadlessAgentSupervisor:
             elif eng == "hq":
                 with suppress(Exception):
                     await self._rt.hq._client.close()
+            elif eng == "muse":
+                with suppress(Exception):
+                    await self._rt.muse._client.close()
             elif eng == "hermes":
                 await self._terminate_managed_hermes()
                 fb = getattr(self._rt.hermes, "_acp_fallback", None)
@@ -531,7 +562,7 @@ class HeadlessAgentSupervisor:
                     if val:
                         self._manually_stopped.discard(eng)
         if isinstance(overrides, dict):
-            for key in ("agy_bin", "hermes_bin", "harness_entry", "hq_agent_bin"):
+            for key in ("agy_bin", "hermes_bin", "harness_entry", "hq_agent_bin", "muse_bin"):
                 if key in overrides and overrides[key] is not None:
                     self._overrides[key] = str(overrides[key]).strip()
         self._save_persisted_config()
@@ -611,6 +642,33 @@ class HeadlessAgentSupervisor:
             return {
                 "id": "hq",
                 "name": "HQ Agent (Rust ACP)",
+                "installed": installed,
+                "running": running,
+                "mode": mode,
+                "pid": pid,
+                "binary_path": cmd_str,
+                "auto_start": auto_on,
+                "restart_count": restarts,
+                "last_started_at": self._last_started_at[eng],
+                "last_error": self._last_errors[eng],
+                "details": details,
+            }
+
+        if eng == "muse":
+            installed = bool(self._config.muse_cmd)
+            running = bool(getattr(self._rt.muse, "_client", None) and self._rt.muse._client.is_running)
+            proc = getattr(self._rt.muse._client, "_proc", None) if hasattr(self._rt.muse, "_client") else None
+            pid = getattr(proc, "pid", None) if (running and proc is not None) else None
+            mode = "managed_headless" if running else ("not_installed" if not installed else "stopped")
+            cmd_str = " ".join(self._config.muse_cmd)
+            details = "Đang chạy ngầm Muse AI ACP" if running else (
+                "Chưa cài Muse AI CLI (muse / muse-acp) trên máy này" if not installed else (
+                    self._last_errors[eng] or "Sẵn sàng khởi chạy ngầm"
+                )
+            )
+            return {
+                "id": "muse",
+                "name": "Muse AI (ACP)",
                 "installed": installed,
                 "running": running,
                 "mode": mode,
@@ -756,6 +814,9 @@ class HeadlessAgentSupervisor:
             elif eng == "hq":
                 if self._config.hq_agent_cmd and not self._rt.hq._client.is_running:
                     await self.start_engine("hq", manual=False)
+            elif eng == "muse":
+                if self._config.muse_cmd and not self._rt.muse._client.is_running:
+                    await self.start_engine("muse", manual=False)
             elif eng == "hermes":
                 if (self._hermes_bin or self._has_hermes_acp()) and not self._is_managed_hermes_alive() and not self._is_hermes_acp_running():
                     if not await self._probe_hermes_http():

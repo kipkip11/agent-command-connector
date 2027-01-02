@@ -28,6 +28,7 @@ from .adapters.antigravity import AntigravityAdapter, is_ephemeral_proxy_workspa
 from .adapters.harness import HarnessAdapter
 from .adapters.hermes import HermesAdapter
 from .adapters.hq import HqAgentAdapter
+from .adapters.muse import MuseAdapter
 from .auth_store import AuthError, AuthPrincipal, UserAuthStore
 from .config import GatewayConfig
 from .fleet_store import FleetStore
@@ -134,6 +135,7 @@ class GatewayRuntime:
             memory_hub=self.memory_hub,
             studio_vault=self.studio_vault,
         )
+        self.muse = MuseAdapter(self.config, self.bus, memory_hub=self.memory_hub)
         self.supervisor = HeadlessAgentSupervisor(self)
         self.push_notifier = HubPushNotifier(self.config.state_dir)
         self.hub_poller = HubBackgroundPoller(self.push_notifier)
@@ -178,6 +180,7 @@ class GatewayRuntime:
             "hermes": "Hermes",
             "harness": "Harness",
             "hq": "HQ Agent",
+            "muse": "Muse AI",
         }.get(engine, engine)
 
         if ev_type == "user.message":
@@ -619,6 +622,8 @@ class GatewayRuntime:
             return self.harness
         if engine == "hq":
             return self.hq
+        if engine == "muse":
+            return self.muse
         raise HTTPException(status_code=404, detail=f"Unknown engine: {engine}")
 
     async def recover_interrupted_sessions(self, *, delay_seconds: float = 2.0) -> list[str]:
@@ -635,7 +640,7 @@ class GatewayRuntime:
         for sess in pending:
             session_id = str(sess.get("session_id") or "")
             raw_engine = str(sess.get("engine") or "antigravity")
-            if not session_id or raw_engine not in ("antigravity", "hermes", "harness", "hq"):
+            if not session_id or raw_engine not in ("antigravity", "hermes", "harness", "hq", "muse"):
                 continue
             engine: EngineId = raw_engine  # type: ignore[assignment]
             cwd = str(sess.get("cwd") or "") or None
@@ -763,6 +768,7 @@ class GatewayRuntime:
             self.hermes.shutdown(),
             self.harness.shutdown(),
             self.hq.shutdown(),
+            self.muse.shutdown(),
             self.remote_worker.shutdown(),
             self.group_orchestrator.shutdown(),
             self.freefall.shutdown(),
@@ -1566,6 +1572,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             rt.antigravity.get_status(),
             rt.hermes.get_status(),
             rt.harness.get_status(),
+            rt.muse.get_status(),
         )
         dumped = []
         for e in engines:
@@ -1805,7 +1812,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         profile: str | None = Query(default=None),
         refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
-        targets: list[EngineId] = [engine] if engine else ["hq", "antigravity", "hermes", "harness"]
+        targets: list[EngineId] = [engine] if engine else ["hq", "antigravity", "hermes", "harness", "muse"]
 
         async def _one(eid: EngineId) -> Any:
             if eid == "hq":
@@ -1814,6 +1821,8 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                 return await rt.antigravity.get_quota(force=refresh)
             if eid == "hermes":
                 return await rt.hermes.get_quota(session_id=session_id, profile=profile)
+            if eid == "muse":
+                return await rt.muse.get_quota(session_id=session_id)
             return await rt.harness.get_quota(session_id=session_id)
 
         results = await asyncio.gather(*(_one(eid) for eid in targets), return_exceptions=True)
@@ -2001,7 +2010,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                 return True
             return False
 
-        target_engines: list[EngineId] = [engine] if engine else ["hq", "antigravity", "hermes", "harness"]
+        target_engines: list[EngineId] = [engine] if engine else ["hq", "antigravity", "hermes", "harness", "muse"]
         live_lists = await asyncio.gather(
             *(rt.adapter_for(eng).list_sessions(cwd=resolved_cwd, profile=profile) for eng in target_engines),
             return_exceptions=True,
@@ -2041,7 +2050,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         res = await list_sessions(engine=None, profile=None, cwd=cwd, limit=200)
         sessions = res.get("sessions") or []
-        counts = {"hq": 0, "antigravity": 0, "hermes": 0, "harness": 0}
+        counts = {"hq": 0, "antigravity": 0, "hermes": 0, "harness": 0, "muse": 0}
         for s in sessions:
             eng = str(s.get("engine") or "")
             if eng in counts:
@@ -2387,7 +2396,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             msg = str(exc)
-            if engine in ("antigravity", "harness", "hq") and is_acp_auth_or_connection_error(exc):
+            if engine in ("antigravity", "harness", "hq", "muse") and is_acp_auth_or_connection_error(exc):
                 msg = (
                     f"Lỗi kết nối/xác thực ACP ({msg}). "
                     "Nếu bạn vừa đổi tài khoản, hãy bấm 'Làm mới kết nối ACP' hoặc chạy 'agy login' trên máy chủ."
