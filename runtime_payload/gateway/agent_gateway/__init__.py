@@ -1,3 +1,3 @@
 """Unified Control Gateway for Antigravity, Hermes Agent, DeepSeek Harness, HQ Agent, and Muse AI."""
 
-__version__ = "2.37.2"
+__version__ = "2.37.3"

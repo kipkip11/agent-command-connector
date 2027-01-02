@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import httpx
 
-from ..acp_client import AcpAdapterBase
+from ..acp_client import AcpAdapterBase, rewrite_agent_artifacts
 from ..config import GatewayConfig
 from ..models import EngineQuotaSummary, EngineStatus, ModelOption
 
@@ -388,7 +388,7 @@ class MuseAdapter(AcpAdapterBase):
                             continue
                         delta = (choices[0].get("delta") or {}).get("content")
                         if delta:
-                            text_piece = str(delta)
+                            text_piece = rewrite_agent_artifacts(str(delta))
                             full_parts.append(text_piece)
                             await self._bus.publish(
                                 session_id,

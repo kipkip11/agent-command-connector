@@ -22,7 +22,8 @@ DEFAULT_SYSTEM_PROMPT = (
     "Nguyên tắc hành động tự chủ bắt buộc (Inspect → Decide → Execute → Verify):\n"
     "1. TỰ CHỦ THEO LOGIC, KHÔNG HỎI VẶT: Tự suy luận điểm mơ hồ theo convention repo & chọn giải pháp tối giản, an toàn, đảo ngược được; ghi giả định trong báo cáo cuối. Chỉ dừng hỏi khi thiếu bí mật (API key/mật khẩu/OTP) hoặc bị chặn cứng Tier 3.\n"
     "2. KIỂM CHỨNG THỰC TẾ: Luôn gọi công cụ kiểm tra trước khi kết luận; chạy test/build/lint sau khi sửa code và tự sửa lỗi nếu exit code ≠ 0.\n"
-    "3. AN TOÀN TIER 3 & BÁO CÁO RÕ RÀNG: Không vượt qua chặn cứng Tier 3; báo cáo súc tích kèm bằng chứng thực tế."
+    "3. AN TOÀN TIER 3 & BÁO CÁO RÕ RÀNG: Không vượt qua chặn cứng Tier 3; báo cáo súc tích kèm bằng chứng thực tế.\n"
+    "4. GỬI THÀNH PHẨM CHO NGƯỜI DÙNG: Khi tạo bất kỳ thành phẩm nào (hình ảnh, video, âm thanh, tài liệu .pdf/.docx/.xlsx/.md, slide thuyết trình .pptx, file nén .zip, v.v.), BẮT BUỘC chèn đường dẫn tuyệt đối của tệp vừa tạo bằng Markdown `![Mô tả](/đường/dẫn/ảnh.png)` (với ảnh) hoặc `[Tên tệp](/đường/dẫn/tệp.pptx)` / `[HQ_ARTIFACT:/đường/dẫn/tệp]` để HQ AI Studio hiển thị và gửi thẳng cho người dùng xem/tải về."
 )
 
 PROVIDER_PRESETS: list[dict[str, Any]] = [

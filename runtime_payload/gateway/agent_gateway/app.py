@@ -11,6 +11,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import zipfile
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -23,7 +24,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from . import __version__
-from .acp_client import AcpSessionBusyError, is_acp_auth_or_connection_error
+from .acp_client import AcpSessionBusyError, is_acp_auth_or_connection_error, rewrite_agent_artifacts
 from .adapters.antigravity import AntigravityAdapter, is_ephemeral_proxy_workspace
 from .adapters.harness import HarnessAdapter
 from .adapters.hermes import HermesAdapter
@@ -2150,10 +2151,31 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
         else:
             events_raw = await rt.bus.replay_since(session_id, after_seq=after_seq)
         events = [ev.model_dump() for ev in events_raw]
+        sess_meta = rt.store.get_session(session_id) or {}
+        sess_cwd = str(sess_meta.get("cwd") or "") or None
+        for msg in history:
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                msg["content"] = rewrite_agent_artifacts(msg["content"], cwd=sess_cwd)
         return {"history": history, "events": events, "latest_seq": latest_seq}
 
     _SAFE_MEDIA_EXTS = {
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".svg", ".pdf",
+        # Images
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".svg", ".ico", ".tiff", ".tif",
+        # Video
+        ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v",
+        # Audio
+        ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus",
+        # Presentations & Documents & Spreadsheets
+        ".pdf", ".pptx", ".ppt", ".key", ".odp",
+        ".docx", ".doc", ".xlsx", ".xls", ".csv", ".txt", ".md", ".json", ".html", ".htm", ".xml", ".rtf",
+        # Design & Archives
+        ".zip", ".tar", ".gz", ".7z", ".cdr", ".ai", ".eps", ".fig", ".psd",
+    }
+    _BLOCKED_MEDIA_PARTS = {".ssh", ".gnupg", ".aws", ".kube", ".docker"}
+    _BLOCKED_MEDIA_NAMES = {
+        "master.key", "auth.db", "auth.db-wal", "auth.db-shm",
+        "desktop_tokens.json", "vapid_keys.json", ".env",
+        "id_rsa", "id_ed25519", ".npmrc", ".netrc", ".git-credentials",
     }
 
     def _is_allowed_media_path(target: Path) -> bool:
@@ -2165,33 +2187,47 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             return False
         if resolved.suffix.lower() not in _SAFE_MEDIA_EXTS:
             return False
+        if any(part in _BLOCKED_MEDIA_PARTS for part in resolved.parts):
+            return False
+        if resolved.name.lower() in _BLOCKED_MEDIA_NAMES:
+            return False
         state_root = rt.config.state_dir.resolve()
-        safe_roots = [
-            state_root / "attachments",
-            state_root / "screenshots",
-            state_root / "design_previews",
-            state_root / "reports",
-            state_root / "media",
+        home = Path.home().resolve()
+        safe_roots: list[Path] = [
+            *rt.config.workspace_roots,
+            state_root,
+            home / "Development",
+            home / "Desktop",
+            home / "Documents",
+            home / "Downloads",
+            home / "Pictures",
+            home / "Movies",
+            home / "Music",
+            home / ".hq_agent",
+            home / ".hermes",
+            home / ".dsh",
+            home / ".muse",
+            Path(tempfile.gettempdir()),
+            Path("/tmp"),
+            Path("/private/tmp"),
         ]
-        for root in safe_roots:
-            try:
-                resolved.relative_to(root.resolve())
-                return True
-            except ValueError:
-                pass
         if ".agent-attachments" in resolved.parts:
             return True
-        for extra_root in [Path.home() / "Development", Path("/tmp"), Path("/private/tmp")]:
+        for root in safe_roots:
             try:
-                if extra_root.exists():
-                    resolved.relative_to(extra_root.resolve())
+                if root.exists():
+                    resolved.relative_to(root.resolve())
                     return True
             except ValueError:
                 pass
         return False
 
     @app.get("/v1/media/file", dependencies=[Depends(require_auth)])
-    async def get_media_file(path: str = Query(..., min_length=1)) -> FileResponse:
+    async def get_media_file(
+        request: Request,
+        path: str = Query(..., min_length=1),
+        download: bool = Query(default=False),
+    ) -> Response:
         target = Path(path.strip())
         if not target.is_absolute():
             raise HTTPException(status_code=400, detail="Đường dẫn tệp không hợp lệ.")
@@ -2199,7 +2235,50 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="Không có quyền truy cập tệp này hoặc tệp không tồn tại.")
         resolved = target.resolve(strict=True)
         mime = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
-        return FileResponse(resolved, media_type=mime, filename=resolved.name)
+        file_size = resolved.stat().st_size
+        range_header = request.headers.get("range", "").strip()
+        if range_header.startswith("bytes=") and not download and file_size > 0:
+            spec = range_header[6:].split(",")[0].strip()
+            parts = spec.split("-", 1)
+            try:
+                start = int(parts[0]) if parts[0] else 0
+                end = int(parts[1]) if len(parts) > 1 and parts[1] else file_size - 1
+            except ValueError:
+                raise HTTPException(status_code=416, detail="Invalid Range header")
+            if start < 0 or start >= file_size or end < start:
+                raise HTTPException(status_code=416, detail="Requested Range Not Satisfiable")
+            end = min(end, file_size - 1)
+            length = end - start + 1
+
+            def _iter_range() -> Any:
+                with resolved.open("rb") as fh:
+                    fh.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = fh.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+            return StreamingResponse(
+                _iter_range(),
+                status_code=206,
+                media_type=mime,
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(length),
+                },
+            )
+        disposition = "attachment" if download else "inline"
+        return FileResponse(
+            resolved,
+            media_type=mime,
+            filename=resolved.name,
+            content_disposition_type=disposition,
+            headers={"Accept-Ranges": "bytes"},
+        )
 
     @app.get("/v1/sessions/{engine}/{session_id}/attachments/{att_id}", dependencies=[Depends(require_auth)])
     async def get_session_attachment(

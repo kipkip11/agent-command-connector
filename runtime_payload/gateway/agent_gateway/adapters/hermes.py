@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from ..acp_client import AcpAdapterBase
+from ..acp_client import AcpAdapterBase, rewrite_agent_artifacts
 from ..config import GatewayConfig, _parse_env_file
 from ..models import EngineQuotaSummary, EngineStatus, ModelOption, PendingApproval, ProfileOption
 
@@ -1150,6 +1150,7 @@ class HermesAdapter:
         if ev_type == "message.delta":
             delta = str(payload.get("delta") or "")
             if delta:
+                delta = rewrite_agent_artifacts(delta)
                 await self._bus.publish(session_id, "hermes", "message.delta", {"delta": delta})
         elif ev_type == "message.interim":
             text = str(payload.get("text") or "")

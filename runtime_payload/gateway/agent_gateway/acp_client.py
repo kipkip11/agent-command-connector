@@ -10,23 +10,95 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Awaitable, Callable
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 _VISION_IMG_RE = re.compile(r"\[HQ_VISION_IMAGE:([^\]]+)\]")
+_ARTIFACT_TAG_RE = re.compile(r"\[HQ_(?:ARTIFACT|FILE):([^\]]+)\]")
+_MD_LINK_RE = re.compile(r"(!?\[[^\]]*\])\(([^)\s]+(?:\s+[^)\s]+)*)\)")
+
+_IMAGE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".svg", ".ico", ".tiff", ".tif",
+}
+
+
+def _strip_file_uri(raw: str) -> str:
+    s = raw.strip()
+    if s.lower().startswith("file://"):
+        rest = unquote(s[7:])
+        if len(rest) >= 3 and rest[0] == "/" and rest[1].isalpha() and rest[2] == ":":
+            rest = rest[1:]
+        return rest
+    return s
+
+
+def _looks_like_local_abs_path(raw: str) -> bool:
+    if len(raw) >= 3 and raw[0].isalpha() and raw[1] == ":" and raw[2] in ("\\", "/"):
+        return True
+    if raw.startswith(("/Users/", "/home/", "/var/", "/private/", "/tmp/", "/opt/", "/Volumes/")):
+        return True
+    return False
+
+
+def _artifact_markdown(raw_path: str, *, alt: str | None = None, force_image: bool = False) -> str:
+    cleaned = _strip_file_uri(raw_path)
+    name = Path(cleaned).name or "artifact"
+    ext = Path(cleaned).suffix.lower()
+    url = f"/v1/media/file?path={quote(cleaned, safe='')}"
+    if force_image or ext in _IMAGE_EXTS:
+        label = (alt or "").strip() or name
+        return f"![{label}]({url})"
+    label = (alt or "").strip() or f"📎 {name}"
+    return f"[{label}]({url})"
+
+
+def rewrite_agent_artifacts(text: str, cwd: str | None = None) -> str:
+    """Normalizes agent-generated image/artifact tags and local file links into /v1/media/file URLs."""
+    if not text:
+        return text
+
+    if "[HQ_VISION_IMAGE:" in text:
+        text = _VISION_IMG_RE.sub(
+            lambda m: f"\n{_artifact_markdown(m.group(1), alt='Ảnh chụp từ Agent', force_image=True)}\n"
+            if m.group(1).strip()
+            else m.group(0),
+            text,
+        )
+
+    if "[HQ_ARTIFACT:" in text or "[HQ_FILE:" in text:
+        text = _ARTIFACT_TAG_RE.sub(
+            lambda m: f"\n{_artifact_markdown(m.group(1))}\n" if m.group(1).strip() else m.group(0),
+            text,
+        )
+
+    if "](" in text:
+        def _repl_md(match: re.Match[str]) -> str:
+            prefix = match.group(1)
+            target = match.group(2).strip().strip("<>")
+            low = target.lower()
+            if not target or low.startswith(("http://", "https://", "/v1/", "data:", "#")):
+                return match.group(0)
+            is_img = prefix.startswith("![")
+            alt_text = prefix[2:-1] if is_img else prefix[1:-1]
+            if low.startswith("file://") or _looks_like_local_abs_path(target):
+                return _artifact_markdown(target, alt=alt_text, force_image=is_img)
+            if cwd and not target.startswith("/"):
+                try:
+                    candidate = (Path(cwd) / target).resolve()
+                    if candidate.is_file():
+                        return _artifact_markdown(str(candidate), alt=alt_text, force_image=is_img)
+                except OSError:
+                    pass
+            return match.group(0)
+
+        text = _MD_LINK_RE.sub(_repl_md, text)
+
+    return text
 
 
 def _rewrite_vision_image_markers(text: str) -> str:
-    if "[HQ_VISION_IMAGE:" not in text:
-        return text
-
-    def _repl(match: re.Match[str]) -> str:
-        raw_path = match.group(1).strip()
-        if not raw_path:
-            return match.group(0)
-        return f"\n![Ảnh chụp từ Agent](/v1/media/file?path={quote(raw_path, safe='')})\n"
-
-    return _VISION_IMG_RE.sub(_repl, text)
+    return rewrite_agent_artifacts(text)
 
 logger = logging.getLogger("agent_gateway.acp")
 
@@ -536,7 +608,8 @@ class AcpAdapterBase:
         if kind == "agent_message_chunk":
             text = extract_acp_text_blocks(update.get("content"))
             if text:
-                text = _rewrite_vision_image_markers(text)
+                sess_meta = self._sessions.get(session_id) or {}
+                text = rewrite_agent_artifacts(text, cwd=sess_meta.get("cwd"))
                 if metrics is not None and text.strip():
                     n = len(text.strip())
                     metrics["assistant_chars"] = metrics.get("assistant_chars", 0) + n
